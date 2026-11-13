@@ -21,12 +21,17 @@ pub struct Gps {
     pub fix: Fix,
     line: Vec<u8, 128>,
     last_rx: Option<Instant>,
+    /// The last 8 bytes, to spot the GPS's binary reply to `configure` between NMEA lines
+    ubx: [u8; 8],
+    /// Whether the GPS took `configure`'s settings (UBX-ACK-ACK) or refused them (ACK-NAK)
+    pub config_accepted: Option<bool>,
 }
 
 impl Gps {
     /// UBX-CFG-VALSET into RAM: airborne <1g dynamic model (the default stops fixing above
     /// 12 km) and, once there's a fix, cyclic-tracking power save (it hampers acquisition with
-    /// weak signals). RAM settings are lost if the GPS restarts, so this is sent repeatedly.
+    /// weak signals). RAM settings are lost if the GPS restarts, so this is sent repeatedly. The
+    /// GPS answers with ACK or NAK, see `config_accepted`.
     pub async fn configure(uart: &mut impl Write, power_save: bool) {
         const DYNMODEL_AIRBORNE_1G: [u8; 5] = [0x21, 0x00, 0x11, 0x20, 6];
         // CFG-PM-OPERATEMODE: 0 full power, 2 cyclic tracking
@@ -67,6 +72,12 @@ impl Gps {
     }
 
     fn feed(&mut self, c: u8) {
+        // UBX-ACK-ACK (05 01) or ACK-NAK (05 00) for CFG-VALSET (06 8A), with its 2-byte length
+        self.ubx.copy_within(1.., 0);
+        self.ubx[7] = c;
+        if let [0xB5, 0x62, 0x05, ack @ (0 | 1), 0x02, 0x00, 0x06, 0x8A] = self.ubx {
+            self.config_accepted = Some(ack == 1);
+        }
         if c == b'\n' {
             if let Ok(s) = core::str::from_utf8(&self.line) {
                 self.fix.parse(s);

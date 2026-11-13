@@ -1,0 +1,3 @@
+# Override the parent folder's embedded target so tests run on the host PC
+[build]
+target = "host-tuple"

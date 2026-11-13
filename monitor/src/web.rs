@@ -9,19 +9,22 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Receiver;
 use std::thread::{sleep, spawn};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tiny_http::{Header, Request, Response, Server};
 
 pub const PORT: u16 = 8080;
-const CSV_KEYS: [&str; 23] = [
-    "time", "seq", "heading", "roll", "pitch", "pressure", "temp", "lat", "lon", "alt", "baro_alt", "sats", "fix",
+const CSV_KEYS: [&str; 27] = [
+    "time", "seq", "heading", "roll", "pitch", "qw", "qx", "qy", "qz", "pressure", "temp", "lat", "lon", "alt", "baro_alt",
+    "sats", "fix",
     "cn0", "radio", "rssi", "snr", "lora_lost", "flrc_ok", "flrc_bad", "flrc_rssi", "blocks_got", "blocks_lost",
 ];
 /// A restart within this long after the last log line continues that flight's logs
 const RESUME_WITHIN: Duration = Duration::from_secs(6 * 3600);
 const LOG_LINES: usize = 50;
+/// Longest an `api/live` request waits for a new picture; well under browser and tunnel timeouts
+const LIVE_WAIT: Duration = Duration::from_secs(15);
 
 /// What the window sends to the web thread.
 pub enum Update {
@@ -50,6 +53,8 @@ pub fn serve(updates: Receiver<Update>, new_flight: bool, report: impl Fn(String
     };
     let mut flight = Flight::open(flight_dir(new_flight), &report);
     let (mut image, mut image_status, mut image_version) = (Vec::new(), String::new(), 0u32);
+    // `api/live` requests waiting for a newer picture than the one they name
+    let mut live_waiting: Vec<(Request, usize, Instant)> = Vec::new();
 
     loop {
         for update in updates.try_iter() {
@@ -79,7 +84,18 @@ pub fn serve(updates: Receiver<Update>, new_flight: bool, report: impl Fn(String
             }
         }
 
-        let Ok(Some(request)) = server.recv_timeout(Duration::from_millis(100)) else { continue };
+        // Each answer is sent from its own thread, so a slow phone never holds up the others
+        let (answer, wait) = live_waiting
+            .drain(..)
+            .partition::<Vec<_>, _>(|(_, version, since)| *version != image_version as usize || since.elapsed() >= LIVE_WAIT);
+        live_waiting = wait;
+        for (request, ..) in answer {
+            let body = json!({ "version": image_version, "status": image_status }).to_string().into_bytes();
+            spawn(move || respond(request, body, "application/json"));
+        }
+
+        // Short, so a new picture or telemetry row goes out with hardly any delay
+        let Ok(Some(request)) = server.recv_timeout(Duration::from_millis(20)) else { continue };
         let url = request.url().to_string();
         let (path, query) = url.split_once('?').unwrap_or((&url, ""));
         match path {
@@ -95,11 +111,15 @@ pub fn serve(updates: Receiver<Update>, new_flight: bool, report: impl Fn(String
                     "photos": flight.photos.get(param(query, "p")..).unwrap_or(&[]),
                     "p": flight.photos.len(),
                     "log": flight.log,
-                    "image": { "version": image_version, "status": image_status },
                 });
-                respond(request, state.to_string().into_bytes(), "application/json")
+                let body = state.to_string().into_bytes();
+                spawn(move || respond(request, body, "application/json"));
             }
-            "/api/image.jpg" => respond(request, image.clone(), "image/jpeg"),
+            "/api/live" => live_waiting.push((request, param(query, "v"), Instant::now())),
+            "/api/image.jpg" => {
+                let jpeg = image.clone();
+                spawn(move || respond(request, jpeg, "image/jpeg"));
+            }
             // Files and tiles are slow, so they don't hold up the page's other requests
             _ if path.starts_with("/photos/") => {
                 let name = path["/photos/".len()..].to_string();

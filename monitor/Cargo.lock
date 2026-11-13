@@ -178,6 +178,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "imgcodec"
+version = "0.1.0"
+
+[[package]]
 name = "io-kit-sys"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -271,6 +275,7 @@ name = "monitor"
 version = "0.1.0"
 dependencies = [
  "image",
+ "imgcodec",
  "jpeg-encoder",
  "serde_json",
  "serialport",

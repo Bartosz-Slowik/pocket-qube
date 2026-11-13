@@ -12,3 +12,10 @@ CONFIG_PM_ENABLE=y
 # Wi-Fi and Bluetooth are never started, so their radio stays off; this keeps unused parts out
 CONFIG_BT_ENABLED=n
 CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n
+# A hung thread (it stops feeding the task watchdog for 15 s) reboots the board instead of just
+# printing a warning
+CONFIG_ESP_TASK_WDT_PANIC=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=15
+# After a crash, wait before rebooting: a board that crashes right after starting can still be
+# flashed over USB
+CONFIG_ESP_SYSTEM_PANIC_REBOOT_DELAY_SECONDS=3

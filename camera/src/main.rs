@@ -1,165 +1,443 @@
-//! XIAO ESP32S3 Sense camera for the PocketQube: takes OV3660 photos, re-encodes them in the
-//! satellite's loss-tolerant JPEG format and hands the image packets to the STM32 over SPI
-//! (mode 0, pins in `board.rs`).
-//! Each 256-byte transfer is `len`, one image packet, the packet's wrapping byte sum, zeros.
-//! To save power the sensor sleeps between photos and the CPU runs at 80 MHz except while encoding.
-//! LED: fast blink while booting, a short flash every 2 s while the STM32 reads photos, else off.
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+//! XIAO ESP32S3 Sense camera for the PocketQube: takes OV3660 photos, encodes them with the
+//! loss-tolerant wavelet codec (`imgcodec`) and hands their packets to the STM32 over SPI (slave,
+//! mode 0, pins in `board.rs`).
+//! It takes photos in a repeating `SCHEDULE`: a quick burst of small ones and two XGA ones in the
+//! sensor's XGA mode, then a Full HD one (see `Shot`). The sensor delivers JPEGs (raw Full HD
+//! wouldn't fit in PSRAM twice); `jpeg.rs` decodes them block by block into the encoder, scaling
+//! down for the burst. The next photo is taken while the end of the
+//! current one goes out, timed by how long that kind of photo took last time, so the STM32 never
+//! waits for a photo and the photo is no older than it has to be.
+//! Each 260-byte transfer is `seq len packet.. crc16(BE) zeros..`; the STM32 drops frames with a
+//! bad CRC.
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use esp_idf_svc::hal::delay::BLOCK;
 use esp_idf_svc::sys::{self, EspError, camera, esp};
-use jpeg_encoder::{Encoder, ImageBuffer, JpegColorType, SamplingFactor};
+use imgcodec::Source;
 use log::{error, info, warn};
 
 mod board;
-mod packets;
+mod jpeg;
 
-const QUALITY: u8 = 70;
-/// Frames per photo; the sharpest is encoded and sent
-const BURST: usize = 5;
-/// The next photo is asked for this many packets before the current one is sent. A burst takes
-/// ~2.5 s and the satellite sends ~95 packets per 3 s cycle, so ~100 packets has it ready just
-/// in time without it waiting stale
-const EARLY_WANT: usize = 100;
-const FRAME: usize = 256;
-/// The STM32 only reads while sending images, so pauses of ~0.3 s are normal
-const LINK_TIMEOUT_MS: u32 = 2000;
+/// About the same bytes on air per pixel as the JPEG quality 70 it replaced
+/// (see `monitor/src/image_sim.rs`)
+const QUALITY: u8 = 62;
+/// The sensor's own JPEG quality (0-63, lower is better): good enough that its artifacts vanish in
+/// the wavelet's, small enough that a Full HD frame fits the driver's buffer (width x height / 5)
+const SENSOR_JPEG_QUALITY: i32 = 12;
+/// Longest exposure for photos; shorter blurs less but needs more gain (noise)
+const MAX_EXPOSURE_US: u32 = 2000;
+/// Frames a normal or Full HD photo is picked from: the biggest JPEG, as the sharpest frame has
+/// the most detail to compress
+const SHARPEST_OF: usize = 5;
+/// Photos in a burst; they're taken as fast as the sensor gives frames
+const BURST_PHOTOS: u8 = 5;
+/// Packets per second the satellite takes (~93 per 3 s cycle), for timing the next photo
+const SEND_RATE: u32 = 30;
+/// `seq`, `len`, a packet of up to 253 bytes and a CRC-16 fit; a multiple of 4 for SPI DMA
+const FRAME: usize = 260;
+/// Missing or broken frames in a row before the camera counts as stuck and the board reboots
+const MAX_BAD_FRAMES: u32 = 10;
+/// Most frames to wait for auto exposure to settle before a photo (~1-2 s)
+const SETTLE_FRAMES: usize = 30;
+/// Pause before rebooting, so a camera that keeps failing can still be flashed over USB
+const REBOOT_DELAY: Duration = Duration::from_secs(3);
 
-const BOOTING: u8 = 0;
-const WORKING: u8 = 1;
-const FAILED: u8 = 2;
-static CAMERA: AtomicU8 = AtomicU8::new(BOOTING);
-static LINK_OK: AtomicBool = AtomicBool::new(false);
+/// What the camera takes, in turn, over and over
+const SCHEDULE: [Shot; 4] = [Shot::Burst, Shot::Normal, Shot::Normal, Shot::FullHd];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Shot {
+    /// `BURST_PHOTOS` small photos in quick succession, 512 x 384
+    Burst,
+    /// 1024 x 768
+    Normal,
+    /// 1920 x 1080
+    FullHd,
+}
+
+impl Shot {
+    /// The sensor's mode. XGA is 2x2 binned from the whole 2048 x 1536 sensor: the full view, low
+    /// noise and right colours. Full HD is a native 1:1 crop of its centre, which comes out purple
+    /// with its own auto white balance, so it borrows XGA's (see `main`). Switching modes resets
+    /// exposure and white balance, so the sensor stays in XGA except for the Full HD shot.
+    fn frame_size(self) -> camera::framesize_t {
+        match self {
+            Shot::Burst | Shot::Normal => camera::framesize_t_FRAMESIZE_XGA,
+            Shot::FullHd => camera::framesize_t_FRAMESIZE_FHD,
+        }
+    }
+
+    /// Decoded at 1/2^this of the sensor's size
+    fn scale(self) -> u8 {
+        match self {
+            Shot::Burst => 1,
+            Shot::Normal | Shot::FullHd => 0,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Shot::Burst => "burst",
+            Shot::Normal => "normal",
+            Shot::FullHd => "Full HD",
+        }
+    }
+
+    /// Guess of how long taking and encoding it takes, before it has been timed
+    fn first_guess_ms(self) -> u32 {
+        match self {
+            Shot::Burst => 3000,
+            Shot::Normal => 3000,
+            Shot::FullHd => 6000,
+        }
+    }
+}
+
+/// How long the next shot in the schedule will take to be ready, from last time; `serve_spi` asks
+/// for it that long before the current photo has gone out
+static NEXT_SHOT_MS: AtomicU32 = AtomicU32::new(3000);
 
 /// SPI DMA needs word-aligned buffers.
 #[repr(align(4))]
 struct Frame([u8; FRAME]);
 
+/// A photo's number and its packets.
+type Photo = (u32, Vec<Vec<u8>>);
+
 fn main() {
     sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
-    thread::Builder::new().stack_size(3072).spawn(led).unwrap();
 
-    // 80 MHz when idle; `cpu_max` raises it to 240 MHz while encoding
-    let pm = sys::esp_pm_config_t { max_freq_mhz: 240, min_freq_mhz: 80, light_sleep_enable: false };
-    esp!(unsafe { sys::esp_pm_configure(&pm as *const _ as *const _) }).unwrap();
-    let mut cpu_max = std::ptr::null_mut();
-    esp!(unsafe {
-        sys::esp_pm_lock_create(sys::esp_pm_lock_type_t_ESP_PM_CPU_FREQ_MAX, 0, c"encode".as_ptr(), &mut cpu_max)
-    })
-    .unwrap();
-
-    // The SPI thread asks for the next photo shortly before it's needed
-    let (want_tx, want_rx) = sync_channel(1);
-    let (photo_tx, photo_rx) = sync_channel(1);
-    thread::Builder::new().stack_size(8192).spawn(move || serve_spi(want_tx, photo_rx)).unwrap();
-
+    let mut tries = 0;
     while let Err(e) = init_camera() {
-        CAMERA.store(FAILED, Relaxed);
+        tries += 1;
+        if tries >= 10 {
+            reboot(&format!("camera init failed {tries} times: {e}"));
+        }
         error!("Camera init failed: {e}, retrying in 1 s");
         thread::sleep(Duration::from_secs(1));
     }
+    // The frame buffers were sized for Full HD at init; the sensor mostly works in XGA
+    set_frame_size(camera::framesize_t_FRAMESIZE_XGA);
+    // The first frames after start are dark or partial
+    skip_frames(10);
+    if let Err(e) = init_spi() {
+        reboot(&format!("SPI slave init failed: {e}"));
+    }
+    info!("Camera and SPI ready");
+
+    let (want_tx, want_rx) = sync_channel(1);
+    let (photo_tx, photo_rx) = sync_channel(1);
+    if let Err(e) = thread::Builder::new().stack_size(8192).spawn(move || serve_spi(want_tx, photo_rx)) {
+        reboot(&format!("can't start the SPI thread: {e}"));
+    }
+
+    // Takes the next shot of the schedule whenever `serve_spi` asks for one
+    watch();
+    let mut took_ms = SCHEDULE.map(Shot::first_guess_ms);
+    NEXT_SHOT_MS.store(took_ms[0], Relaxed);
+    let mut photo = 0u32;
+    for (n, &shot) in SCHEDULE.iter().enumerate().cycle() {
+        wait(&want_rx);
+        let start = Instant::now();
+        let mut waited = Duration::ZERO;
+        let other_mode = shot.frame_size() != camera::framesize_t_FRAMESIZE_XGA;
+        if other_mode {
+            // XGA's white balance is right; locked to it, Full HD should be too
+            let gains = awb_gains();
+            set_frame_size(shot.frame_size());
+            set_manual_awb(Some(gains));
+        }
+        let frame_us = settle_exposure();
+        let frames = if shot == Shot::Burst {
+            take_burst(BURST_PHOTOS as usize, frame_us)
+        } else {
+            vec![take_sharpest(SHARPEST_OF, frame_us)]
+        };
+        if other_mode {
+            set_frame_size(camera::framesize_t_FRAMESIZE_XGA);
+            set_manual_awb(None);
+        }
+        let count = frames.len() as u8;
+        for (i, data) in frames.into_iter().enumerate() {
+            feed();
+            let Some(jpeg) = jpeg::Jpeg::new(data, shot.scale(), feed) else {
+                warn!("Photo {photo}: the sensor's JPEG is unreadable, skipped");
+                continue;
+            };
+            let (w, h) = (jpeg.width(), jpeg.height());
+            let burst = if shot == Shot::Burst { imgcodec::burst(i as u8, count) } else { 0 };
+            let encoding = Instant::now();
+            // Image ids 0x80.. belong to the camera, so they never clash with the STM32's stored images
+            let packets = imgcodec::encode(jpeg, QUALITY, 0x80 | (photo & 0x7F) as u8, burst);
+            feed();
+            let bytes: usize = packets.iter().map(Vec::len).sum();
+            let which = if shot == Shot::Burst { format!("burst {}/{count}", i + 1) } else { shot.name().to_string() };
+            info!(
+                "Photo {photo} ({which}, {w}x{h}): {bytes} bytes in {} packets, encoded in {} ms",
+                packets.len(),
+                encoding.elapsed().as_millis()
+            );
+            waited += hand_over(&photo_tx, (photo, packets));
+            photo += 1;
+        }
+        // Only the work counts: waiting for the SPI thread to take a photo isn't time it needs
+        took_ms[n] = start.elapsed().saturating_sub(waited).as_millis() as u32;
+        NEXT_SHOT_MS.store(took_ms[(n + 1) % SCHEDULE.len()], Relaxed);
+    }
+}
+
+/// Gives a photo to the SPI thread, which only takes it once the one before has gone out (up to
+/// ~30 s for Full HD), feeding the watchdog meanwhile. Returns how long that took.
+fn hand_over(tx: &SyncSender<Photo>, photo: Photo) -> Duration {
+    let start = Instant::now();
+    let mut photo = photo;
     loop {
-        want_rx.recv().unwrap();
-        let start = std::time::Instant::now();
-        unsafe { sys::esp_pm_lock_acquire(cpu_max) };
-        let jpeg = loop {
-            match burst(QUALITY) {
-                Some(jpeg) => break jpeg,
-                None => {
-                    CAMERA.store(FAILED, Relaxed);
-                    error!("Capture failed, retrying in 1 s");
-                    thread::sleep(Duration::from_secs(1));
-                }
+        feed();
+        match tx.try_send(photo) {
+            Ok(()) => return start.elapsed(),
+            Err(TrySendError::Full(p)) => {
+                photo = p;
+                thread::sleep(Duration::from_millis(50));
             }
-        };
-        unsafe { sys::esp_pm_lock_release(cpu_max) };
-        CAMERA.store(WORKING, Relaxed);
-        info!("Photo ready in {} ms, {} bytes", start.elapsed().as_millis(), jpeg.len());
-        photo_tx.send(jpeg).unwrap();
+            Err(TrySendError::Disconnected(_)) => reboot("the SPI thread stopped"),
+        }
     }
 }
 
-/// Wakes the sensor, encodes the sharpest of a few frames and puts the sensor back to standby.
-fn burst(quality: u8) -> Option<Vec<u8>> {
-    sensor_standby(false);
-    // Frames still buffered from before standby, then one only partly exposed
-    for _ in 0..3 {
-        let fb = unsafe { camera::esp_camera_fb_get() };
-        if !fb.is_null() {
-            unsafe { camera::esp_camera_fb_return(fb) };
+/// Waits for the other thread's next message, feeding the watchdog; reboots if that thread died.
+fn wait<T>(rx: &Receiver<T>) -> T {
+    loop {
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(v) => return v,
+            Err(RecvTimeoutError::Timeout) => feed(),
+            Err(RecvTimeoutError::Disconnected) => reboot("the other thread stopped"),
         }
     }
-    // Copied out: holding a driver buffer while grabbing the next starves the 2-buffer driver
-    let (mut best, mut best_score, mut size) = (Vec::new(), None, (0, 0));
-    for _ in 0..BURST {
-        let fb = unsafe { camera::esp_camera_fb_get() };
-        if !fb.is_null() {
-            let f = unsafe { &*fb };
-            let (w, h) = (f.width as usize, f.height as usize);
-            let yuyv = unsafe { std::slice::from_raw_parts(f.buf, f.len) };
-            if yuyv.len() == w * h * 2 {
-                let score = sharpness(yuyv, w, h);
-                if best_score.is_none_or(|s| score > s) {
-                    best.clear();
-                    best.extend_from_slice(yuyv);
-                    (best_score, size) = (Some(score), (w as u16, h as u16));
-                }
+}
+
+/// Hands out one packet per SPI transfer as the STM32 reads them. Asks for the next shot when
+/// what's left of the current photo takes about as long to send as that shot takes to be ready.
+fn serve_spi(want: SyncSender<()>, photos: Receiver<Photo>) {
+    watch();
+    let mut tx = Frame([0; FRAME]);
+    let mut seq = 0u8;
+    // Never blocks: one request waiting is enough
+    let ask = || {
+        if let Err(TrySendError::Disconnected(())) = want.try_send(()) {
+            reboot("the photo thread stopped");
+        }
+    };
+    ask();
+    loop {
+        let (photo, packets) = wait(&photos);
+        let start = Instant::now();
+        // Bits the STM32 clocked per transfer: all of them, some, or none
+        let (mut full, mut short, mut none) = (0u32, 0u32, 0u32);
+        for (i, packet) in packets.iter().enumerate() {
+            feed();
+            // 20% and 10 packets to spare
+            let early = (NEXT_SHOT_MS.load(Relaxed) * SEND_RATE / 1000 * 6 / 5 + 10) as usize;
+            if packets.len() - i <= early {
+                ask();
             }
-            unsafe { camera::esp_camera_fb_return(fb) };
+            fill(&mut tx, seq, packet);
+            seq = seq.wrapping_add(1);
+            match transfer(&tx) {
+                bits if bits >= FRAME * 8 => full += 1,
+                0 => none += 1,
+                _ => short += 1,
+            }
         }
-        // Lets the idle task run, or the task watchdog complains
-        thread::sleep(Duration::from_millis(10));
+        info!(
+            "Photo {photo} sent in {} ms: {full} transfers complete, {short} cut short, {none} with no clock",
+            start.elapsed().as_millis()
+        );
     }
-    sensor_standby(true);
-    best_score?;
-    encode(&best, size.0, size.1, quality)
 }
 
-/// Summed brightness steps between neighbouring pixels, sampled every 4th pixel of every 4th
-/// row: motion blur lowers it. Nearly black or white frames score 0.
-fn sharpness(yuyv: &[u8], w: usize, h: usize) -> u64 {
-    let row = w * 2;
-    let (mut steps, mut sum, mut n) = (0u64, 0u64, 0u64);
-    for r in (0..h - 1).step_by(4) {
-        for c in (0..w - 1).step_by(4) {
-            // Brightness (Y) is every other byte
-            let i = r * row + c * 2;
-            let y = yuyv[i] as i32;
-            steps += (y - yuyv[i + 2] as i32).unsigned_abs() as u64 + (y - yuyv[i + row] as i32).unsigned_abs() as u64;
-            sum += y as u64;
-            n += 1;
-        }
-    }
-    if (16..=240).contains(&(sum / n.max(1))) { steps } else { 0 }
-}
-
-/// OV3660 software standby (SYSTEM_CTROL0 bit 6); register settings survive it.
-fn sensor_standby(on: bool) {
+/// Switches the sensor's mode; drops the frames still on the way in the old one.
+fn set_frame_size(size: camera::framesize_t) {
     let s = unsafe { camera::esp_camera_sensor_get() };
-    if let Some(set_reg) = unsafe { (*s).set_reg } {
-        unsafe { set_reg(s, 0x3008, 0x40, if on { 0x40 } else { 0 }) };
+    if unsafe { (*s).set_framesize.unwrap()(s, size) } != 0 {
+        warn!("Camera: can't switch frame size to {size}");
+    }
+    skip_frames(2);
+}
+
+/// White balance gains (red, green, blue, in 1/1024) auto white balance chose. OV3660: 12 bits
+/// each at 0x3400..0x3405.
+fn awb_gains() -> [u32; 3] {
+    [0x3400, 0x3402, 0x3404].map(|r| (get_reg(r) & 0xF) << 8 | get_reg(r + 1))
+}
+
+/// Locks the white balance to `gains`, or with None hands it back to auto white balance
+/// (manual bit: 0x3406 bit 0).
+fn set_manual_awb(gains: Option<[u32; 3]>) {
+    match gains {
+        Some(gains) => {
+            for (reg, gain) in [0x3400, 0x3402, 0x3404].into_iter().zip(gains) {
+                set_reg(reg, gain >> 8);
+                set_reg(reg + 1, gain & 0xFF);
+            }
+            set_reg(0x3406, 0x01);
+        }
+        None => set_reg(0x3406, 0x00),
     }
 }
 
-fn led() {
-    unsafe {
-        sys::gpio_reset_pin(board::LED);
-        sys::gpio_set_direction(board::LED, sys::gpio_mode_t_GPIO_MODE_OUTPUT);
+/// Waits until auto exposure is steady (exposure and gain within 5% for 3 frames in a row, at most
+/// `SETTLE_FRAMES`): after the last photo's capped exposure, or as the light changes. Returns the
+/// frame period in µs, measured from the frames' timestamps.
+fn settle_exposure() -> u32 {
+    let (mut last, mut steady, mut period, mut prev_us) = (None, 0, u32::MAX, None::<i64>);
+    for _ in 0..SETTLE_FRAMES {
+        feed();
+        let fb = unsafe { camera::esp_camera_fb_get() };
+        if fb.is_null() {
+            continue;
+        }
+        let ts = unsafe { (*fb).timestamp };
+        unsafe { camera::esp_camera_fb_return(fb) };
+        let us = ts.tv_sec as i64 * 1_000_000 + ts.tv_usec as i64;
+        // The shortest gap is one frame; longer ones had frames dropped in between
+        if let Some(prev) = prev_us.filter(|&p| us > p) {
+            period = period.min((us - prev) as u32);
+        }
+        prev_us = Some(us);
+        let now = (exposure_lines(), gain_16ths());
+        let close = |a: u32, b: u32| a.abs_diff(b) * 20 <= a.max(b);
+        steady = if last.is_some_and(|(e, g)| close(e, now.0) && close(g, now.1)) { steady + 1 } else { 0 };
+        last = Some(now);
+        if steady >= 2 && period != u32::MAX {
+            break;
+        }
     }
-    for tick in 0u32.. {
-        let on = match CAMERA.load(Relaxed) {
-            BOOTING => tick % 2 == 0,
-            WORKING => LINK_OK.load(Relaxed) && tick % 20 == 0,
-            _ => false,
-        };
-        // Lit when low
-        unsafe { sys::gpio_set_level(board::LED, !on as u32) };
-        thread::sleep(Duration::from_millis(100));
+    if steady < 2 {
+        warn!("Camera: auto exposure still changing after {SETTLE_FRAMES} frames");
     }
+    // 15 fps if no two frames were timed
+    if period == u32::MAX { 66_667 } else { period }
+}
+
+/// The JPEG of the frame among the next `frames` with the most detail: the payload swings and
+/// spins, so some frames are blurred, and blurred frames compress smaller.
+fn take_sharpest(frames: usize, frame_us: u32) -> Vec<u8> {
+    let exposure = cap_exposure(frame_us);
+    // Frames already exposed before the change
+    skip_frames(2);
+    let mut best = Vec::new();
+    let mut sizes = Vec::new();
+    for _ in 0..frames {
+        let jpeg = grab_frame();
+        sizes.push(jpeg.len());
+        if jpeg.len() > best.len() {
+            best = jpeg;
+        }
+    }
+    // Back to auto exposure, so it follows the light until the next photo
+    set_reg(0x3503, 0);
+    info!("Sharpest of {frames} frames (JPEG bytes {sizes:?}), {exposure}, white balance R G B {:?}/1024", awb_gains());
+    best
+}
+
+/// The JPEGs of the next `photos` frames, as fast as they come.
+fn take_burst(photos: usize, frame_us: u32) -> Vec<Vec<u8>> {
+    let exposure = cap_exposure(frame_us);
+    skip_frames(2);
+    let frames = (0..photos).map(|_| grab_frame()).collect();
+    set_reg(0x3503, 0);
+    info!("Burst of {photos} frames, {exposure}, white balance R G B {:?}/1024", awb_gains());
+    frames
+}
+
+/// The next complete frame's JPEG, copied out of the driver: holding its buffer would starve the
+/// 2-buffer driver. Reboots if the camera keeps failing.
+fn grab_frame() -> Vec<u8> {
+    for _ in 0..MAX_BAD_FRAMES {
+        feed();
+        let fb = unsafe { camera::esp_camera_fb_get() };
+        if fb.is_null() {
+            warn!("Frame: none arrived");
+            continue;
+        }
+        let f = unsafe { &*fb };
+        let data = unsafe { std::slice::from_raw_parts(f.buf, f.len) };
+        let jpeg = data.starts_with(&[0xFF, 0xD8]).then(|| data.to_vec());
+        unsafe { camera::esp_camera_fb_return(fb) };
+        match jpeg {
+            Some(jpeg) => return jpeg,
+            None => warn!("Frame: not a JPEG ({} bytes)", f.len),
+        }
+    }
+    reboot("the camera gives no complete frames")
+}
+
+fn skip_frames(n: usize) {
+    for _ in 0..n {
+        feed();
+        let fb = unsafe { camera::esp_camera_fb_get() };
+        if !fb.is_null() {
+            unsafe { camera::esp_camera_fb_return(fb) };
+        }
+    }
+}
+
+/// Caps the exposure auto exposure chose at `MAX_EXPOSURE_US` and raises the gain to match, so
+/// the brightness stays but moving things blur less (at the cost of noise). Returns a summary.
+/// OV3660: exposure in 1/16 lines at 0x3500..0x3502, gain in 1/16 at 0x350A..0x350B, manual
+/// AEC/AGC bits at 0x3503. A line lasts the frame period over the lines per frame (VTS,
+/// 0x380E..0x380F): the sensor's clock differs between sizes and JPEG or raw output, so it's
+/// measured (`frame_us`, from frame timestamps) rather than assumed.
+fn cap_exposure(frame_us: u32) -> String {
+    let exposure = exposure_lines();
+    let gain = gain_16ths();
+    let vts = (get_reg(0x380E) << 8 | get_reg(0x380F)).max(1);
+    let line_us = frame_us as f32 / vts as f32;
+    let us = |lines: u32| (lines as f32 * line_us) as u32;
+    let max = ((MAX_EXPOSURE_US as f32 / line_us) as u32).max(1);
+    if exposure <= max {
+        return format!("exposure {} us (auto), gain {:.1}x", us(exposure), gain as f32 / 16.0);
+    }
+    let new_gain = (gain * exposure / max).min(0x3FF);
+    set_reg(0x3503, 0x03);
+    set_reg(0x3500, (max >> 12) & 0xF);
+    set_reg(0x3501, (max >> 4) & 0xFF);
+    set_reg(0x3502, (max << 4) & 0xF0);
+    set_reg(0x350A, new_gain >> 8);
+    set_reg(0x350B, new_gain & 0xFF);
+    format!(
+        "exposure {} us capped from {} us, gain {:.1}x from {:.1}x (frame {} us, {vts} lines)",
+        us(max),
+        us(exposure),
+        new_gain as f32 / 16.0,
+        gain as f32 / 16.0,
+        frame_us
+    )
+}
+
+/// Exposure auto exposure chose, in lines.
+fn exposure_lines() -> u32 {
+    (get_reg(0x3500) & 0xF) << 12 | get_reg(0x3501) << 4 | get_reg(0x3502) >> 4
+}
+
+/// Gain auto exposure chose, in 1/16.
+fn gain_16ths() -> u32 {
+    (get_reg(0x350A) & 0x3) << 8 | get_reg(0x350B)
+}
+
+fn get_reg(reg: i32) -> u32 {
+    let s = unsafe { camera::esp_camera_sensor_get() };
+    unsafe { (*s).get_reg.unwrap()(s, reg, 0xFF).max(0) as u32 }
+}
+
+fn set_reg(reg: i32, value: u32) {
+    let s = unsafe { camera::esp_camera_sensor_get() };
+    unsafe { (*s).set_reg.unwrap()(s, reg, 0xFF, value as i32) };
 }
 
 fn init_camera() -> Result<(), EspError> {
@@ -182,10 +460,12 @@ fn init_camera() -> Result<(), EspError> {
         xclk_freq_hz: board::CAM_XCLK_HZ,
         ledc_timer: camera::ledc_timer_t_LEDC_TIMER_0,
         ledc_channel: camera::ledc_channel_t_LEDC_CHANNEL_0,
-        // Raw pixels: the sensor's own JPEG has no restart markers for loss-tolerant packets
-        pixel_format: camera::pixformat_t_PIXFORMAT_YUV422,
-        // XGA: the largest size whose two frame buffers fit in PSRAM and the monitor's block limit
-        frame_size: camera::framesize_t_FRAMESIZE_XGA,
+        // JPEG: raw Full HD frames (4 MB each) wouldn't fit in PSRAM twice. `jpeg.rs` decodes them
+        pixel_format: camera::pixformat_t_PIXFORMAT_JPEG,
+        jpeg_quality: SENSOR_JPEG_QUALITY,
+        // The largest size taken, so the frame buffers are big enough for it; `main` then
+        // switches to XGA, where the sensor mostly works
+        frame_size: camera::framesize_t_FRAMESIZE_FHD,
         fb_count: 2,
         fb_location: camera::camera_fb_location_t_CAMERA_FB_IN_PSRAM,
         grab_mode: camera::camera_grab_mode_t_CAMERA_GRAB_LATEST,
@@ -195,113 +475,69 @@ fn init_camera() -> Result<(), EspError> {
     config.__bindgen_anon_2.pin_sccb_scl = board::CAM_SCL;
     esp!(unsafe { camera::esp_camera_init(&config) })?;
 
-    let s = unsafe { camera::esp_camera_sensor_get() };
-    unsafe {
-        // One step darker than auto: shorter exposures blur less, and the bright sky doesn't clip
-        if let Some(set_ae_level) = (*s).set_ae_level {
-            set_ae_level(s, -1);
-        }
-        // Night mode would allow long exposures
-        if let Some(set_aec2) = (*s).set_aec2 {
-            set_aec2(s, 0);
-        }
-    }
-
-    // The first frames are dark until auto exposure settles
-    for _ in 0..10 {
-        let fb = unsafe { camera::esp_camera_fb_get() };
-        if !fb.is_null() {
-            unsafe { camera::esp_camera_fb_return(fb) };
-        }
-    }
-    sensor_standby(true);
-    info!("Camera ready");
     Ok(())
 }
 
-/// Encodes a YUV422 frame like the monitor's `prepare_image`.
-fn encode(yuyv: &[u8], w: u16, h: u16, quality: u8) -> Option<Vec<u8>> {
-    let mut jpeg = Vec::new();
-    let mut encoder = Encoder::new(&mut jpeg, quality);
-    // The monitor's grey filler for lost blocks assumes exactly these settings
-    encoder.set_sampling_factor(SamplingFactor::R_4_2_0);
-    encoder.set_optimized_huffman_tables(false);
-    encoder.set_restart_interval(1);
-    let ok = yuyv.len() >= w as usize * h as usize * 2 && encoder.encode_image(Yuyv(yuyv, w, h)).is_ok();
-    ok.then_some(jpeg)
+/// Writes `seq len packet.. crc16(BE) zeros..` into `f`; the CRC covers `seq`, `len` and the packet.
+fn fill(f: &mut Frame, seq: u8, packet: &[u8]) {
+    let end = 2 + packet.len();
+    f.0.fill(0);
+    f.0[0] = seq;
+    f.0[1] = packet.len() as u8;
+    f.0[2..end].copy_from_slice(packet);
+    let crc = crc16(&f.0[..end]);
+    f.0[end..end + 2].copy_from_slice(&crc.to_be_bytes());
 }
 
-/// Camera frame in YUV422 (Y0 U Y1 V per pixel pair); JPEG takes the same YCbCr per pixel.
-struct Yuyv<'a>(&'a [u8], u16, u16);
-
-impl ImageBuffer for Yuyv<'_> {
-    fn get_jpeg_color_type(&self) -> JpegColorType {
-        JpegColorType::Ycbcr
-    }
-    fn width(&self) -> u16 {
-        self.1
-    }
-    fn height(&self) -> u16 {
-        self.2
-    }
-    fn fill_buffers(&self, y: u16, buffers: &mut [Vec<u8>; 4]) {
-        let row = self.1 as usize * 2;
-        for px in self.0[y as usize * row..][..row].chunks_exact(4) {
-            buffers[0].extend_from_slice(&[px[0], px[2]]);
-            buffers[1].extend_from_slice(&[px[1], px[1]]);
-            buffers[2].extend_from_slice(&[px[3], px[3]]);
+/// CRC-16/CCITT-FALSE; must match the satellite's `crc16`.
+fn crc16(data: &[u8]) -> u16 {
+    let mut crc = 0xFFFFu16;
+    for &b in data {
+        crc ^= (b as u16) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x1021 } else { crc << 1 };
         }
     }
+    crc
 }
 
-/// Hands out one image packet per SPI transfer; the STM32 is the master and reads when it has
-/// air time. Image ids have the top bit set so they never clash with the STM32's stored images.
-fn serve_spi(want: SyncSender<()>, photos: Receiver<Vec<u8>>) {
-    init_spi().expect("SPI slave init failed");
-    let mut frame = Frame([0; FRAME]);
-    let mut id = 0u8;
-    want.send(()).unwrap();
-    loop {
-        let jpeg = photos.recv().unwrap();
-        let packets = packets::packets(&jpeg, 0x80 | id);
-        for (i, p) in packets.iter().enumerate() {
-            if packets.len() - i == EARLY_WANT.min(packets.len()) {
-                want.send(()).unwrap();
-            }
-            frame.0.fill(0);
-            frame.0[0] = p.len() as u8;
-            frame.0[1..=p.len()].copy_from_slice(&p);
-            frame.0[p.len() + 1] = p.iter().fold(0u8, |sum, b| sum.wrapping_add(*b));
-            // Repeats the packet if the STM32 cut the transfer short
-            while transfer(&frame) < FRAME * 8 {}
-        }
-        info!("Photo {id} sent");
-        id = (id + 1) & 0x7F;
-    }
-}
-
-/// Waits until the STM32 has read `frame`; returns the number of bits it clocked.
+/// Waits until the STM32 has read `frame`; returns how many bits it clocked. Waits as long as it
+/// takes (the STM32 may be off), feeding the watchdog meanwhile.
 fn transfer(frame: &Frame) -> usize {
     let mut t = sys::spi_slave_transaction_t {
         length: FRAME * 8,
         tx_buffer: frame.0.as_ptr() as *const _,
         ..Default::default()
     };
-    esp!(unsafe { sys::spi_slave_queue_trans(sys::spi_host_device_t_SPI2_HOST, &mut t, BLOCK) })
-        .expect("SPI queue failed");
+    if let Err(e) = esp!(unsafe { sys::spi_slave_queue_trans(sys::spi_host_device_t_SPI2_HOST, &mut t, BLOCK) }) {
+        reboot(&format!("SPI queue failed: {e}"));
+    }
     let mut done = std::ptr::null_mut();
-    // FREERTOS_HZ is 1000, so ticks are ms
-    while unsafe { sys::spi_slave_get_trans_result(sys::spi_host_device_t_SPI2_HOST, &mut done, LINK_TIMEOUT_MS) }
-        != sys::ESP_OK
-    {
-        if LINK_OK.swap(false, Relaxed) {
-            warn!("STM32 stopped reading");
+    loop {
+        match esp!(unsafe { sys::spi_slave_get_trans_result(sys::spi_host_device_t_SPI2_HOST, &mut done, 1000) }) {
+            Ok(()) => return unsafe { (*done).trans_len },
+            Err(e) if e.code() == sys::ESP_ERR_TIMEOUT as i32 => feed(),
+            Err(e) => reboot(&format!("SPI transfer failed: {e}")),
         }
     }
-    if !LINK_OK.swap(true, Relaxed) {
-        info!("STM32 is reading");
-    }
-    unsafe { (*done).trans_len }
+}
+
+/// Logs why and reboots. Waits first, so the USB port stays up long enough to flash new firmware
+/// even if the camera keeps failing right after starting.
+fn reboot(why: &str) -> ! {
+    error!("Rebooting in {} s: {why}", REBOOT_DELAY.as_secs());
+    thread::sleep(REBOOT_DELAY);
+    unsafe { sys::esp_restart() }
+}
+
+/// Puts the calling thread under the task watchdog: if it doesn't `feed` it for 15 s
+/// (`CONFIG_ESP_TASK_WDT_TIMEOUT_S`), the camera reboots.
+fn watch() {
+    unsafe { sys::esp_task_wdt_add(std::ptr::null_mut()) };
+}
+
+fn feed() {
+    unsafe { sys::esp_task_wdt_reset() };
 }
 
 fn init_spi() -> Result<(), EspError> {
@@ -325,3 +561,4 @@ fn init_spi() -> Result<(), EspError> {
     // Keeps CS idle while the STM32 is resetting, so no transfer eats a packet
     esp!(unsafe { sys::gpio_set_pull_mode(board::SPI_CS, sys::gpio_pull_mode_t_GPIO_PULLUP_ONLY) })
 }
+

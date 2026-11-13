@@ -3,7 +3,7 @@
 //! (see `sondehub.rs`). Stop it with Ctrl+C.
 //! Usage: `cargo run --release` (auto-detects the port) or `cargo run --release -- COM5`.
 //! After a restart it continues the last flight's logs; add `--new` to start a new flight.
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::thread::spawn;
 use std::time::{Duration, Instant};
 
@@ -13,13 +13,20 @@ use image_rx::{ImageRx, to_jpeg};
 use telemetry::Telemetry;
 
 mod image_rx;
+#[cfg(test)]
+mod image_sim;
 mod serial;
 mod sondehub;
 mod telemetry;
 mod web;
 
-/// Encoding the live image for the page costs ~15 ms, so it isn't done for every packet
-const LIVE_IMAGE_EVERY: Duration = Duration::from_millis(500);
+/// A live picture costs ~40 ms (decode and JPEG), so it isn't made for every packet
+const LIVE_IMAGE_EVERY: Duration = Duration::from_millis(200);
+/// Share of the gap to the GPS-derived sea level pressure closed per telemetry row (every 3 s):
+/// ~10 minutes to follow the weather, long enough to average out GPS altitude noise
+const REFERENCE_FOLLOW: f32 = 1.0 / 200.0;
+/// Satellites used before GPS altitude is trusted as the barometer's reference
+const MIN_SATS_FOR_REFERENCE: u32 = 5;
 
 /// What the other threads send to the main loop.
 pub enum Msg {
@@ -72,8 +79,20 @@ fn main() {
         last_live_image: None,
         last_line: String::new(),
     };
-    for msg in rx {
-        station.handle(msg);
+    // Waking up regularly shows the last packets of an image even when no more arrive
+    loop {
+        match rx.recv_timeout(station.until_live_image()) {
+            Ok(msg) => {
+                station.handle(msg);
+                // Everything already waiting first, so the picture drawn next is the newest
+                for msg in rx.try_iter() {
+                    station.handle(msg);
+                }
+                station.send_image();
+            }
+            Err(RecvTimeoutError::Timeout) => station.send_image(),
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
     }
 }
 
@@ -121,7 +140,6 @@ impl Station {
                     false => self.link.flrc_bad += 1,
                 }
                 self.link.flrc_rssi_sum += rssi as f32;
-                self.send_image();
                 return;
             }
             Msg::Status(text) => text,
@@ -137,14 +155,22 @@ impl Station {
         }
         println!("{line}");
         if let Some(t) = Telemetry::parse(&line) {
-            if t.has_fix() && t.alt.is_finite() && t.pressure.is_finite() && self.sea_level_pa.is_none() {
-                self.sea_level_pa = Some(t.pressure / (1.0 - t.alt / 44330.0).powf(5.255));
+            // The barometer gives smooth altitude changes; GPS keeps its reference right. Sea level
+            // pressure changes with the weather (several hPa a day, ~8 m per hPa), so it slowly
+            // follows what the GPS altitude says instead of staying at its first value
+            let good_fix = t.sats.parse::<u32>().is_ok_and(|s| s >= MIN_SATS_FOR_REFERENCE);
+            if t.has_fix() && good_fix && t.alt.is_finite() && t.pressure.is_finite() {
+                let p0 = t.pressure / (1.0 - t.alt / 44330.0).powf(5.255);
+                self.sea_level_pa = Some(self.sea_level_pa.map_or(p0, |old| old + (p0 - old) * REFERENCE_FOLLOW));
             }
             let p0 = self.sea_level_pa.unwrap_or(101_325.0);
             let baro_alt = t.pressure.is_finite().then(|| 44330.0 * (1.0 - (t.pressure / p0).powf(0.1903)));
+            let (heading, pitch, roll) = t.heading_pitch_roll().map_or((None, None, None), |(h, p, r)| (Some(h), Some(p), Some(r)));
+            let [qw, qx, qy, qz] = t.quat.map_or([None; 4], |q| q.map(Some));
             let row = json!({
-                "time": web::unix_secs(), "seq": t.seq, "heading": t.heading, "roll": t.roll,
-                "pitch": t.pitch, "pressure": t.pressure, "temp": t.temp, "lat": t.lat, "lon": t.lon,
+                "time": web::unix_secs(), "seq": t.seq, "heading": heading, "roll": roll, "pitch": pitch,
+                "qw": qw, "qx": qx, "qy": qy, "qz": qz, "attitude": t.attitude(),
+                "pressure": t.pressure, "temp": t.temp, "lat": t.lat, "lon": t.lon,
                 "alt": t.alt, "baro_alt": baro_alt, "sats": t.sats, "fix": t.fix, "cn0": t.cn0, "radio": t.radio,
                 "rssi": t.rssi(), "snr": t.snr(), "lora_lost": self.lora_lost(&t),
                 "flrc_ok": self.link.flrc_ok, "flrc_bad": self.link.flrc_bad, "flrc_rssi": self.link.flrc_rssi(),
@@ -171,18 +197,30 @@ impl Station {
         if gap < 100 { gap } else { 0 }
     }
 
+    /// How long until the next live picture may be made, so one waiting for that goes out on time.
+    fn until_live_image(&self) -> Duration {
+        if !self.image.changed() {
+            return LIVE_IMAGE_EVERY;
+        }
+        let left = self.last_live_image.map_or(Duration::ZERO, |t| LIVE_IMAGE_EVERY.saturating_sub(t.elapsed()));
+        left.max(Duration::from_millis(1))
+    }
+
     /// Passes saved photos and the live image to the web page.
     fn send_image(&mut self) {
-        let saved = self.image.saved.take();
-        if let Some((name, complete)) = &saved {
-            let t = self.telemetry.as_ref().filter(|t| t.has_fix());
-            let _ = self.web.send(web::Update::Photo(json!({
-                "name": name, "time": web::unix_secs(), "partial": *complete < 100, "complete": complete,
-                "alt": t.map(|t| t.alt), "lat": t.map(|t| t.lat), "lon": t.map(|t| t.lon),
-            })));
-        }
         // A finished image goes out at once, one in progress only every LIVE_IMAGE_EVERY
         let due = self.last_live_image.is_none_or(|t| t.elapsed() >= LIVE_IMAGE_EVERY);
+        if due {
+            self.image.redraw_if_changed();
+        }
+        let saved = self.image.saved.take();
+        if let Some(s) = &saved {
+            let t = self.telemetry.as_ref().filter(|t| t.has_fix());
+            let _ = self.web.send(web::Update::Photo(json!({
+                "name": s.name, "time": web::unix_secs(), "partial": s.percent < 100, "complete": s.percent,
+                "label": s.label, "alt": t.map(|t| t.alt), "lat": t.map(|t| t.lat), "lon": t.map(|t| t.lon),
+            })));
+        }
         if self.image.dirty && (due || saved.is_some()) {
             if let Some(img) = &self.image.rgba {
                 let status = format!("{} | RSSI {} dBm", self.image.status, self.rssi);
@@ -191,5 +229,52 @@ impl Station {
             self.image.dirty = false;
             self.last_live_image = Some(Instant::now());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// While a camera photo arrives, the web page gets a new live picture at least every
+    /// `LIVE_IMAGE_EVERY`, with a status its progress bar reads (`packet <sent>/<total>`).
+    #[test]
+    fn live_image_while_photo_arrives() {
+        let (w, h) = (256, 192);
+        let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i % 253) as u8).collect();
+        let packets = imgcodec::encode(&imgcodec::Planes::from_rgb(&rgb, w, h), 60, 0x81, 0);
+        let (web, updates) = channel();
+        let mut station = Station {
+            web,
+            sondehub: None,
+            telemetry: None,
+            sea_level_pa: None,
+            image: ImageRx::default(),
+            rssi: 0,
+            link: LinkStats::default(),
+            last_live_image: None,
+            last_line: String::new(),
+        };
+        let mut progress = Vec::new();
+        for chunk in packets[..packets.len() - 1].chunks(packets.len() / 4) {
+            for p in chunk {
+                station.handle(Msg::Image { data: p.clone(), crc_ok: true, rssi: -90 });
+            }
+            // As if LIVE_IMAGE_EVERY passed
+            station.last_live_image = Some(Instant::now() - LIVE_IMAGE_EVERY);
+            station.send_image();
+            for u in updates.try_iter() {
+                if let web::Update::Image(jpeg, status) = u {
+                    assert!(image::load_from_memory(&jpeg).is_ok());
+                    let (_, rest) = status.split_once("packet ").expect(&status);
+                    let (sent, rest) = rest.split_once('/').unwrap();
+                    let total: u32 = rest.split(',').next().unwrap().parse().unwrap();
+                    progress.push((sent.parse::<u32>().unwrap(), total));
+                }
+            }
+        }
+        assert!(progress.len() >= 4, "{progress:?}");
+        assert!(progress.windows(2).all(|p| p[0].0 < p[1].0), "{progress:?}");
+        assert!(progress.iter().all(|&(_, total)| total as usize == packets.len()));
     }
 }

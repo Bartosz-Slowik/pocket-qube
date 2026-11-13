@@ -13,7 +13,8 @@ use embassy_stm32::exti::{self, ExtiInput};
 use embassy_stm32::gpio::{Input, Level, Output, Pull, Speed};
 use embassy_stm32::spi::{self, Spi};
 use embassy_stm32::usart::{self, UartTx};
-use embassy_stm32::{bind_interrupts, interrupt, rcc, time::Hertz};
+use embassy_stm32::wdg::IndependentWatchdog;
+use embassy_stm32::{bind_interrupts, interrupt, peripherals, rcc, time::Hertz};
 use embassy_time::{Duration, Instant, Timer};
 use lr2021::Lr2021;
 use panic_probe as _;
@@ -43,6 +44,10 @@ const FLRC_SILENCE: Duration = Duration::from_millis(300);
 const SWITCH_EARLY_MS: u64 = 20;
 const SILENCE_WARNING: Duration = Duration::from_secs(10);
 const LED_FLASH: Duration = Duration::from_millis(60);
+/// The main loop feeds the watchdog at least every `POLL`; this long without, the board resets
+const WATCHDOG_US: u32 = 4_000_000;
+/// Radio failures in a row before the whole board is rebooted rather than just the radio
+const MAX_FAILURES: u32 = 5;
 
 bind_interrupts!(struct Irqs {
     EXTI2 => exti::InterruptHandler<interrupt::typelevel::EXTI2>;
@@ -80,17 +85,42 @@ async fn main(_spawner: Spawner) {
     };
     let keys = Keys { lora_only: Input::new(p.PB15, Pull::Up), new_flight: Input::new(p.PB14, Pull::Up) };
     let mut lora_only = false;
+    // Resets the board if the main loop stalls: a hung radio, or a panic
+    let mut watchdog = IndependentWatchdog::new(p.IWDG, WATCHDOG_US);
+    watchdog.unleash();
 
+    let mut quick_failures = 0;
     loop {
+        let mut tries = 0;
         while let Err((step, e)) = radio::setup(&mut radio).await {
+            tries += 1;
+            if tries >= MAX_FAILURES {
+                reboot(&mut uart, "radio setup keeps failing").await;
+            }
             log!(&mut uart, "Radio setup failed at {step}: {:?}, retrying in 1 s", e);
+            watchdog.pet();
             Timer::after_secs(1).await;
+            watchdog.pet();
         }
         log!(&mut uart, "Listening: LoRa {} kHz, FLRC {} kHz, {}", LORA_HZ / 1000, FLRC_HZ / 1000, describe_mode(lora_only));
         // Only returns on a radio error; the loop then resets the radio
-        let (step, e) = listen(&mut radio, &mut dio8, &mut uart, &mut leds, &keys, &mut lora_only).await;
+        let started = Instant::now();
+        let (step, e) = listen(&mut radio, &mut dio8, &mut uart, &mut leds, &keys, &mut lora_only, &mut watchdog).await;
         log!(&mut uart, "Radio error at {step}: {:?}, resetting radio", e);
+        // Errors right after every radio reset mean resetting the radio alone doesn't help
+        quick_failures = if started.elapsed() < Duration::from_secs(10) { quick_failures + 1 } else { 0 };
+        if quick_failures >= MAX_FAILURES {
+            reboot(&mut uart, "radio errors keep coming back").await;
+        }
     }
+}
+
+/// Reboots the whole board, after telling the PC why.
+async fn reboot(uart: &mut Uart, why: &str) -> ! {
+    log!(uart, "Rebooting: {why}");
+    // Lets the UART and RTT get the line out
+    Timer::after_millis(50).await;
+    cortex_m::peripheral::SCB::sys_reset()
 }
 
 fn describe_mode(lora_only: bool) -> &'static str {
@@ -121,6 +151,7 @@ async fn listen(
     leds: &mut Leds,
     keys: &Keys,
     lora_only: &mut bool,
+    watchdog: &mut IndependentWatchdog<'static, peripherals::IWDG>,
 ) -> Error {
     let mut buf = [0u8; 255];
     // setup() leaves the radio in LoRa
@@ -133,6 +164,7 @@ async fn listen(
     let mut led_off_at = Instant::now();
 
     loop {
+        watchdog.pet();
         let result: Result<(), Error> = async {
             let pressed = keys.lora_only.is_low();
             if pressed && !was_pressed {

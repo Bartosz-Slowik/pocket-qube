@@ -1,0 +1,10 @@
+[package]
+name = "imgcodec"
+version = "0.1.0"
+edition = "2021"
+
+# Shared by the camera (encoder) and the monitor (decoder), so both always agree on the format.
+[dependencies]
+
+[profile.test]
+opt-level = 3

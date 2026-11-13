@@ -22,7 +22,7 @@ opt-level = "z"
 [dependencies]
 log = "0.4"
 esp-idf-svc = "0.53"
-jpeg-encoder = "0.7"
+imgcodec = { path = "../imgcodec" }
 
 [build-dependencies]
 embuild = "0.33"

@@ -32,6 +32,12 @@ bind_interrupts!(struct Irqs {
 
 /// One telemetry packet per cycle; FLRC image packets fill the rest.
 const CYCLE: Duration = Duration::from_secs(3);
+/// Radio failures in a row (each also resets the radio) before the whole board reboots
+const MAX_RADIO_FAILURES: u32 = 5;
+/// Share of the gap to the GPS-derived sea level pressure closed per cycle (3 s): ~10 minutes
+const REFERENCE_FOLLOW: f32 = 1.0 / 200.0;
+/// Satellites used before GPS altitude is trusted as the barometer's reference
+const MIN_SATS_FOR_REFERENCE: u8 = 5;
 /// FLRC stops this long before the next telemetry, leaving time for `lora_mode` and the sensors
 const FLRC_STOP: Duration = Duration::from_millis(200);
 
@@ -57,16 +63,18 @@ async fn main(_spawner: Spawner) {
         Output::new(p.PA4, Level::High, Speed::VeryHigh),
     );
     let mut radio_ok = false;
+    // Setups and transmit cycles that failed since the last good cycle
+    let mut radio_failures = 0u32;
 
     // ESP32-S3 camera on SPI2; it's the SPI slave and hands out ready-made image packets
     let mut cam_cfg = spi::Config::default();
     cam_cfg.frequency = Hertz(4_000_000);
-    let mut camera = camera::Camera {
-        spi: spi::Spi::new(p.SPI2, p.PB13, p.PB15, p.PB14, p.GPDMA1_CH2, p.GPDMA1_CH3, cam_cfg),
-        cs: Output::new(p.PB12, Level::High, Speed::VeryHigh),
-        last_packet: None,
-        last_warning: None,
-    };
+    // Reads all zeros (fails the CRC) instead of noise when the ESP32 isn't driving MISO
+    cam_cfg.miso_pull = Pull::Down;
+    let mut camera = camera::Camera::new(
+        spi::Spi::new(p.SPI2, p.PB13, p.PB15, p.PB14, p.GPDMA1_CH2, p.GPDMA1_CH3, cam_cfg),
+        Output::new(p.PB12, Level::High, Speed::VeryHigh),
+    );
 
     // Sensors (BNO055 + BMP388 sharing I2C1), set up inside the loop so they can recover
     let i2c = RefCell::new(I2c::new_blocking(p.I2C1, p.PB6, p.PB7, Default::default()));
@@ -92,11 +100,24 @@ async fn main(_spawner: Spawner) {
     let mut ground_pa: Option<f32> = None;
     let mut sea_level_pa: Option<f32> = None;
     let mut next_tx = Instant::now();
+    // Whether the GPS acknowledged the airborne mode, logged once
+    let mut gps_configured = false;
     loop {
         watchdog.pet();
         // Every minute, in case the GPS restarted and lost its RAM settings
         if seq % 20 == 0 {
             gps::Gps::configure(&mut uart, gps.fix.ok).await;
+        }
+        match gps.config_accepted.take() {
+            Some(true) if !gps_configured => {
+                info!("GPS: airborne mode (and power save) accepted");
+                gps_configured = true;
+            }
+            Some(false) => {
+                error!("GPS refused the airborne mode config: it would stop fixing above 12 km");
+                gps_configured = false;
+            }
+            _ => {}
         }
 
         if !radio_ok {
@@ -105,8 +126,16 @@ async fn main(_spawner: Spawner) {
                     info!("Radio ready");
                     radio_ok = true;
                 }
-                Err((step, e)) => error!("Radio setup failed at {}: {}", step, e),
+                Err((step, e)) => {
+                    error!("Radio setup failed at {}: {}", step, e);
+                    radio_failures += 1;
+                }
             }
+        }
+        // Resetting the radio alone hasn't helped: start the whole board over
+        if radio_failures >= MAX_RADIO_FAILURES {
+            error!("Radio failed {} times in a row, rebooting", radio_failures);
+            cortex_m::peripheral::SCB::sys_reset();
         }
         // BNO055 needs ~650 ms after power-on, so early attempts can fail
         if !imu_ok {
@@ -120,20 +149,25 @@ async fn main(_spawner: Spawner) {
         if baro.is_none() {
             baro = Bmp388::new(RefCellDevice::new(&i2c), Delay, Address::Primary)
                 .or_else(|_| Bmp388::new(RefCellDevice::new(&i2c), Delay, Address::Secondary))
-                .and_then(|mut b| b.set_oversampling(Oversampling::X2, Oversampling::X2).map(|()| b))
+                // Bosch's settings for precise slow altitude: 16x pressure, 2x temperature
+                // oversampling (~40 ms per forced measurement, far less noise than 2x)
+                .and_then(|mut b| b.set_oversampling(Oversampling::X16, Oversampling::X2).map(|()| b))
                 .inspect(|_| info!("BMP388 ready"))
                 .inspect_err(|e| error!("BMP388 init failed (tried 0x76 and 0x77): {}", Debug2Format(e)))
                 .ok();
         }
 
-        let (heading, roll, pitch) = match imu_ok.then(|| imu.euler_angles()) {
-            Some(Ok(e)) => (e.c, e.a, e.b),
+        // Orientation as a quaternion: Euler angles jump (by 180° in heading and roll) as the
+        // payload swings through their singular points, and this BNO055 is mounted upside down,
+        // right at pitch ±180°
+        let orientation = match imu_ok.then(|| imu.quaternion()) {
+            Some(Ok(q)) => Some([q.s, q.v.x, q.v.y, q.v.z]),
             Some(Err(e)) => {
                 warn!("BNO055 read failed: {}, re-initializing", Debug2Format(&e));
                 imu_ok = false;
-                (f32::NAN, f32::NAN, f32::NAN)
+                None
             }
-            None => (f32::NAN, f32::NAN, f32::NAN),
+            None => None,
         };
         let (pa, temp) = match baro.as_mut().map(|b| b.forced_measurement()) {
             Some(Ok(m)) => (m.pressure as f32, m.temperature as f32),
@@ -150,10 +184,17 @@ async fn main(_spawner: Spawner) {
             info!("Ground pressure: {}Pa", pa as u32);
             ground_pa = Some(pa);
         }
-        if sea_level_pa.is_none() && g.ok && pa.is_finite() {
+        // Sea level pressure follows the weather: it slowly tracks what the GPS altitude says
+        // (see the monitor's `REFERENCE_FOLLOW`) instead of staying at its first value
+        if g.ok && g.sats >= MIN_SATS_FOR_REFERENCE && pa.is_finite() {
             let p0 = pa / powf(1.0 - g.alt / 44330.0, 5.255);
-            info!("Sea level pressure from GPS: {}Pa", p0 as u32);
-            sea_level_pa = Some(p0);
+            sea_level_pa = Some(match sea_level_pa {
+                None => {
+                    info!("Sea level pressure from GPS: {}Pa", p0 as u32);
+                    p0
+                }
+                Some(old) => old + (p0 - old) * REFERENCE_FOLLOW,
+            });
         }
         let asl = altitude(pa, sea_level_pa.unwrap_or(101_325.0));
         let agl = altitude(pa, ground_pa.unwrap_or(f32::NAN));
@@ -168,9 +209,7 @@ async fn main(_spawner: Spawner) {
         };
         let telemetry = telemetry::Telemetry {
             seq,
-            heading,
-            roll,
-            pitch,
+            orientation,
             pressure: pa,
             temp,
             lat: g.lat,
@@ -182,9 +221,10 @@ async fn main(_spawner: Spawner) {
             cn0: g.best_cn0,
         }
         .encode();
+        let [qw, qx, qy, qz] = orientation.unwrap_or([f32::NAN; 4]);
         info!(
-            "#{:03} H{} R{} P{} {}Pa {}C {},{} {}m S{} F{} | {}m ASL, {}m above ground | GPS hears {} sats, best {}dBHz",
-            seq, heading, roll, pitch, pa, temp, g.lat, g.lon, g.alt, g.sats, fix, roundf(asl), roundf(agl), g.tracked, g.best_cn0
+            "#{:03} Q{},{},{},{} {}Pa {}C {},{} {}m S{} F{} | {}m ASL, {}m above ground | GPS hears {} sats, best {}dBHz",
+            seq, qw, qx, qy, qz, pa, temp, g.lat, g.lon, g.alt, g.sats, fix, roundf(asl), roundf(agl), g.tracked, g.best_cn0
         );
 
         if radio_ok {
@@ -193,6 +233,9 @@ async fn main(_spawner: Spawner) {
             if let Err((step, e)) = transmit_cycle(&mut radio, &mut gps, &mut uart, &telemetry, &mut camera, &mut images, next_tx).await {
                 error!("TX #{} failed at {}: {}, resetting radio", seq, step, e);
                 radio_ok = false;
+                radio_failures += 1;
+            } else {
+                radio_failures = 0;
             }
         } else {
             gps.listen(&mut uart, Instant::now() + Duration::from_millis(500)).await;
@@ -225,14 +268,17 @@ async fn transmit_cycle(
     gps.listen(uart, Instant::now() + Duration::from_millis(30)).await;
     let mut image: Vec<u8, { image::MAX_PACKET }> = Vec::new();
     let mut packet: Vec<u8, { radio::MAX_LEN }> = Vec::new();
+    // Stored test photo packets sent this cycle
+    let mut stored = 0;
     while Instant::now() + radio::LBT_MAX + radio::flrc_airtime(radio::MAX_LEN) + FLRC_STOP < next_tx {
         if !camera.next(&mut image).await {
             if camera.alive() {
-                // The ESP32 is still encoding the next photo
-                gps.listen(uart, Instant::now() + Duration::from_millis(20)).await;
+                // Damaged frame, or the ESP32 is taking the next photo
+                gps.listen(uart, Instant::now() + Duration::from_millis(5)).await;
                 continue;
             }
             images.next(&mut image);
+            stored += 1;
         }
         // Before computing the timing prefix, so a wait for the channel can't make it wrong
         forced += !radio::channel_clear(radio).await? as u32;
@@ -259,6 +305,7 @@ async fn transmit_cycle(
     if unconfirmed > 0 {
         warn!("FLRC: no TX done for {} packets", unconfirmed);
     }
+    camera.report(stored);
     radio::lora_mode(radio).await
 }
 

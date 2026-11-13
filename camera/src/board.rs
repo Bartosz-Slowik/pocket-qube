@@ -12,10 +12,10 @@ pub const CAM_HREF: i32 = 47;
 pub const CAM_PCLK: i32 = 13;
 
 // SPI slave to the STM32's SPI2 (PB13 SCK, PB14 MISO, PB15 MOSI, PB12 CS)
-pub const SPI_SCK: i32 = 7; // D8
+// SCK comes in on D0 through a wire from PB13: on D8 (GPIO7) the clock didn't get through
+pub const SPI_SCK: i32 = 1; // D0
 pub const SPI_MISO: i32 = 8; // D9
 pub const SPI_MOSI: i32 = 9; // D10
 pub const SPI_CS: i32 = 4; // D3
 
-/// User LED, lit when low. It's also the SD card's CS, so leave the SD slot empty.
-pub const LED: i32 = 21;
+// GPIO21 (user LED) is also the SD card's CS, and the SD slot shares the SPI pins: leave it empty.

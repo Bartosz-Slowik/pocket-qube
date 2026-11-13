@@ -148,10 +148,12 @@ function ascentRate() {
   return alt.slice(5).map((q, i) => [q[0], (q[1] - alt[i][1]) / (q[0] - alt[i][0])]).filter(q => isFinite(q[1]));
 }
 
-// Share of the current photo's blocks that arrived; jumps back to 0 without gliding for a new photo
+// How far the current photo has got: the camera's wavelet photos say which packet of how many
+// arrived last, the stored JPEGs how many blocks arrived. Jumps back to 0 without gliding for a
+// new photo
 let progressImage = null;
 function showProgress(status) {
-  const m = status.match(/Image (\d+):.*blocks (\d+)\/(\d+)/);
+  const m = status.match(/Image (\d+):.*(?:packet|blocks) (\d+)\/(\d+)/);
   if (!m) return;
   const bar = document.querySelector('#progress div');
   if (m[1] !== progressImage) {
@@ -185,7 +187,8 @@ const PIVOT = [0, 2.6, 0];
 // Camera lens: a cylinder standing on the top back-right corner, looking up (+y)
 const LENS = { x: 0.6, z: -0.6, r: 0.3, y0: 1, y1: 1.6 };
 
-/// The payload hanging on its line, rotated by heading/roll/pitch in degrees.
+/// The payload hanging on its line, turned by the row's `attitude` (a rotation matrix from the
+/// IMU's quaternion, see the monitor's `telemetry.rs`: no jumps, unlike Euler angles).
 function drawModel(r) {
   const c = document.getElementById('model'), g = c.getContext('2d');
   c.width = c.clientWidth * devicePixelRatio; c.height = c.clientHeight * devicePixelRatio;
@@ -193,16 +196,11 @@ function drawModel(r) {
   const w = c.clientWidth;
   const rad = d => d * Math.PI / 180;
   // Without IMU data the model just hangs straight
-  const att = r && r.heading !== null && r.roll !== null && r.pitch !== null ? r : null;
-  // The BNO055 sits upside down in the satellite, so flip about the forward axis first
-  const h = att ? -rad(att.heading) : 0, ro = att ? rad(att.roll) + Math.PI : 0, p = att ? rad(att.pitch) : 0;
+  const m = (r && r.attitude) || [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
   const tilt = 20 * Math.PI / 180;
-  // Roll about the forward axis, pitch about the side axis, heading about vertical, then a
-  // fixed camera tilt so the top is visible
-  const rotate = ([x, y, z]) => {
-    [x, y] = [x * Math.cos(ro) - y * Math.sin(ro), x * Math.sin(ro) + y * Math.cos(ro)];
-    [y, z] = [y * Math.cos(p) - z * Math.sin(p), y * Math.sin(p) + z * Math.cos(p)];
-    [x, z] = [x * Math.cos(h) + z * Math.sin(h), -x * Math.sin(h) + z * Math.cos(h)];
+  // The payload's orientation, then a fixed camera tilt so the top is visible
+  const rotate = (v) => {
+    let [x, y, z] = m.map(row => row[0] * v[0] + row[1] * v[1] + row[2] * v[2]);
     [y, z] = [y * Math.cos(tilt) - z * Math.sin(tilt), y * Math.sin(tilt) + z * Math.cos(tilt)];
     return [x, y, z];
   };
@@ -263,7 +261,7 @@ function drawModel(r) {
   line([px, 0], [px, py]);
   shapes.sort((a, b) => a[0] - b[0]).forEach(([, draw]) => draw());
   g.fillStyle = '#fff'; g.beginPath(); g.arc(px, py, 4, 0, 2 * Math.PI); g.fill();
-  if (!att) { g.fillStyle = '#777'; g.font = '12px sans-serif'; g.fillText(r ? 'No IMU data' : 'Waiting for telemetry…', 8, c.clientHeight - 8); }
+  if (!(r && r.attitude)) { g.fillStyle = '#777'; g.font = '12px sans-serif'; g.fillText(r ? 'No IMU data' : 'Waiting for telemetry…', 8, c.clientHeight - 8); }
 }
 drawModel(null);
 
@@ -274,7 +272,9 @@ function addPhoto(ph) {
   const a = document.createElement('a');
   a.href = 'photos/' + ph.name; a.target = '_blank';
   const where = ph.alt === null ? '' : ` · ${ph.alt.toFixed(0)} m`;
-  a.innerHTML = `<img loading="lazy" src="photos/${ph.name}" alt=""><span>${new Date(ph.time * 1000).toLocaleTimeString()}${where}${ph.partial ? ` · ${ph.complete ?? 'partial'}%` : ''}</span>`;
+  // What kind of camera photo (burst k/5, XGA, Full HD); older log entries have none
+  const kind = ph.label ? `<b>${ph.label}</b><br>` : '';
+  a.innerHTML = `<img loading="lazy" src="photos/${ph.name}" alt=""><span>${kind}${new Date(ph.time * 1000).toLocaleTimeString()}${where}${ph.partial ? ` · ${ph.complete ?? 'partial'}%` : ''}</span>`;
   g.prepend(a);
 }
 
@@ -311,12 +311,6 @@ async function poll() {
       graph('gps', [{ name: 'Sats heard', color: '#e6781e', points: sats('0') },
                     { name: 'Sats used', color: '#50c878', points: sats('1') }]);
     }
-    if (s.image.version !== imageVersion && s.image.version > 0) {
-      imageVersion = s.image.version;
-      document.getElementById('live').src = 'api/image.jpg?v=' + imageVersion;
-    }
-    document.getElementById('istatus').textContent = s.image.status;
-    showProgress(s.image.status);
     document.getElementById('log').textContent = s.log.join('\n');
     document.getElementById('conn').textContent = 'live · ' + new Date().toLocaleTimeString();
   } catch (e) {
@@ -325,6 +319,41 @@ async function poll() {
   setTimeout(poll, 1000);
 }
 poll();
+
+// Live image: the server answers `api/live` as soon as there's a newer picture than `imageVersion`
+// (or after a while with the same one), so new pictures show without polling delay
+async function live() {
+  for (;;) {
+    try {
+      const s = await (await fetch('api/live?v=' + imageVersion)).json();
+      if (s.version !== imageVersion) {
+        imageVersion = s.version;
+        document.getElementById('istatus').textContent = s.status;
+        showProgress(s.status);
+        if (s.version > 0) loadLive(s.version);
+      }
+    } catch (e) {
+      await new Promise(r => setTimeout(r, 1000));
+    }
+  }
+}
+live();
+
+// Only one picture downloads at a time, and the newest one next: on a slow link older pictures
+// are skipped instead of queueing up, and a download is never cut short by a newer one
+let liveWanted = 0, liveLoading = false;
+function loadLive(version) {
+  liveWanted = version;
+  if (liveLoading) return;
+  liveLoading = true;
+  const img = new Image();
+  img.onload = img.onerror = () => {
+    if (img.naturalWidth) document.getElementById('live').src = img.src;
+    liveLoading = false;
+    if (liveWanted !== version) loadLive(liveWanted);
+  };
+  img.src = 'api/image.jpg?v=' + version;
+}
 </script>
 </body>
 </html>

@@ -62,9 +62,10 @@ pub fn print_telemetry(uart: &mut Uart, data: &[u8], p: &Pkt) {
         v => v as f32 / 10.0,
     };
     let degrees = |i: usize| i32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) as f64 / 1e7;
-    let heading = match u16_at(1) {
-        u16::MAX => f32::NAN,
-        v => v as f32 / 10.0,
+    // Orientation quaternion x, y, z (w >= 0 follows from them); i16::MIN: no IMU
+    let quat = |i: usize| match u16_at(1) as i16 {
+        i16::MIN => f32::NAN,
+        _ => u16_at(i) as i16 as f32 / 16384.0,
     };
     let pressure = match u32::from_le_bytes([b[7], b[8], b[9], 0]) {
         0xFF_FFFF => f32::NAN,
@@ -77,11 +78,11 @@ pub fn print_telemetry(uart: &mut Uart, data: &[u8], p: &Pkt) {
     };
     log!(
         uart,
-        "#{:03} H{:.1} R{:.1} P{:.1} {:.0}Pa {:.1}C {:.5},{:.5} {}m S{} F{fix} {}dBHz | RSSI {rssi}dBm SNR {snr}dB",
+        "#{:03} Q{:.4}/{:.4}/{:.4} {:.0}Pa {:.1}C {:.5},{:.5} {}m S{} F{fix} {}dBHz | RSSI {rssi}dBm SNR {snr}dB",
         b[0],
-        heading,
-        tenths(3),
-        tenths(5),
+        quat(1),
+        quat(3),
+        quat(5),
         pressure,
         tenths(10),
         degrees(12),

@@ -101,4 +101,59 @@ mod tests {
         long.extend([1, 0]);
         assert_eq!(cobs_decode(&long), Some((1..=254u8).collect()));
     }
+
+    /// The receiver's `send_frame` (receiver/src/output.rs), to test the whole ground path.
+    fn receiver_frame(kind: u8, head: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut out = vec![0];
+        let (mut code_at, mut code) = (0, 1u8);
+        for &b in [kind].iter().chain(head).chain(body) {
+            if b == 0 {
+                out[code_at] = code;
+                code_at = out.len();
+                out.push(0);
+                code = 1;
+                continue;
+            }
+            out.push(b);
+            code += 1;
+            if code == 0xFF {
+                out[code_at] = code;
+                code_at = out.len();
+                out.push(0);
+                code = 1;
+            }
+        }
+        out[code_at] = code;
+        out.push(0);
+        out
+    }
+
+    /// Camera encoder → receiver serial frames → this decoder → `ImageRx`, with packets lost.
+    #[test]
+    fn camera_photo_through_receiver_frames() {
+        let photo = image::open("../assets/photo1.jpg").unwrap().to_rgb8();
+        let photo = image::imageops::crop_imm(&photo, 0, 0, 640, 448).to_image();
+        let packets = imgcodec::encode(&imgcodec::Planes::from_rgb(photo.as_raw(), 640, 448), 62, 0x80, 0);
+        assert!(packets.iter().all(|p| p.len() <= imgcodec::MAX_PACKET));
+
+        let mut rx = crate::image_rx::ImageRx::default();
+        let mut direct = imgcodec::Decoder::new(imgcodec::info(&packets[0]).unwrap());
+        for (n, p) in packets.iter().enumerate() {
+            if n % 4 == 0 {
+                continue; // lost on air
+            }
+            let frame = receiver_frame(b'I', &[1, 0xB0, 0xFF], p);
+            // The receiver's COBS buffer is 320 bytes
+            assert!(frame.len() <= 320, "{}", frame.len());
+            let decoded = cobs_decode(&frame).unwrap();
+            let [b'I', crc_ok, _, _, data @ ..] = decoded.as_slice() else { panic!("bad frame") };
+            rx.add(data, *crc_ok != 0);
+            direct.add(p);
+        }
+        rx.redraw_if_changed();
+        let shown = rx.rgba.as_ref().expect("no picture");
+        let expected = direct.render().to_rgb();
+        assert!(shown.pixels().zip(expected.chunks(3)).all(|(a, b)| a.0[..3] == *b), "{}", rx.status);
+        assert_eq!(rx.blocks_got as usize, packets.len() - packets.len().div_ceil(4));
+    }
 }

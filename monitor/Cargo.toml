@@ -7,7 +7,13 @@ default-run = "monitor"
 [dependencies]
 serialport = "4.7"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+imgcodec = { path = "../imgcodec" }
 jpeg-encoder = "0.7"
 tiny_http = "0.12.0"
 serde_json = "1.0.154"
 ureq = "3.5.0"
+
+# Live pictures (decode, JPEG) take ~40 ms optimized but ~250 ms not: dependencies are always
+# optimized, so `cargo run` keeps up with the packets too
+[profile.dev.package."*"]
+opt-level = 3
