@@ -177,6 +177,29 @@ fn live_frame_cost() {
     println!("render {render:?}, jpeg {:?} ({} bytes)", t.elapsed(), jpeg.len());
 }
 
+/// Cost of the live picture's JPEG for a Full HD frame: the old `image` encoder (with its RGBA to
+/// RGB copy), `jpeg-encoder` straight from RGBA, and halved for the live view first.
+/// Run: `cargo test live_jpeg_cost -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn live_jpeg_cost() {
+    let photo = image::open(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(PHOTOS[2])).unwrap();
+    let img = photo.resize_exact(1920, 1080, imageops::FilterType::Triangle).to_rgba8();
+    let time = |name: &str, f: &dyn Fn() -> Vec<u8>| {
+        let t = std::time::Instant::now();
+        let n = (0..5).map(|_| f().len()).last().unwrap();
+        println!("{name}: {:?} per frame, {n} bytes", t.elapsed() / 5);
+    };
+    time("image crate, full size", &|| {
+        let mut out = Vec::new();
+        let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 70).encode_image(&rgb).unwrap();
+        out
+    });
+    time("to_jpeg, full size", &|| crate::image_rx::to_jpeg(&img, 70));
+    time("live_jpeg (scaled)", &|| crate::image_rx::live_jpeg(&img));
+}
+
 /// Packets per photo at the camera's sizes (a real photo scaled to each).
 /// Run: `cargo test --release photo_sizes -- --ignored --nocapture`
 #[test]

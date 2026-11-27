@@ -8,6 +8,10 @@ use crate::web::unix_secs;
 /// One all-grey 16x16 block (4:2:0, standard Huffman tables); keeps the JPEG decodable until
 /// `conceal` paints over it.
 const GREY_BLOCK: [u8; 4] = [0x28, 0xA2, 0x8A, 0x00];
+/// Camera photos of at most this many pixels (the 512x384 bursts) aren't decoded while they
+/// arrive: they take only a few seconds, so the page just moves its progress bar and shows the
+/// photo once it's complete
+const NO_PREVIEW_MAX_PIXELS: usize = 512 * 384;
 
 /// A photo just saved to `images/`.
 pub struct Saved {
@@ -178,8 +182,10 @@ impl ImageRx {
             self.blocks_lost += total.saturating_sub(expected) as u32;
         }
         self.next_block = from_header.then_some(0);
+        // Small photos have no preview to save, so what arrived of them is decoded now
+        let unpreviewed = || self.wavelet.as_ref().filter(|d| d.packets > 0).and_then(render_wavelet);
         if !self.complete
-            && let Some(img) = self.rgba.take()
+            && let Some(img) = self.rgba.take().or_else(unpreviewed)
         {
             let label = self.wavelet.as_ref().map(|d| PhotoLabel::of(&d.info));
             let name = match &label {
@@ -202,7 +208,8 @@ impl ImageRx {
         self.rgba = None;
     }
 
-    /// Shows the wavelet photo so far, saving it once all its packets arrived.
+    /// Shows the wavelet photo so far, saving it once all its packets arrived. Small photos only
+    /// update `status` (the page's progress bar) until they're complete.
     fn redraw_wavelet(&mut self) {
         let Some(d) = &self.wavelet else { return };
         let info = d.info;
@@ -212,9 +219,10 @@ impl ImageRx {
             "Image {}: {}, packet {}/{}, {} arrived ({} units)",
             info.id, label.text, d.sent, info.packets, d.packets, d.units
         );
-        let rgb = d.render().to_rgb();
-        let Some(img) = image::RgbImage::from_raw(info.width as u32, info.height as u32, rgb) else { return };
-        let img = image::DynamicImage::ImageRgb8(img).to_rgba8();
+        if !complete && info.width * info.height <= NO_PREVIEW_MAX_PIXELS {
+            return;
+        }
+        let Some(img) = render_wavelet(d) else { return };
         if complete && !self.complete {
             let name = format!("{}-{}.jpg", unix_secs(), label.slug);
             let path = format!("images/{name}");
@@ -299,11 +307,51 @@ impl ImageRx {
     }
 }
 
+fn render_wavelet(d: &imgcodec::Decoder) -> Option<image::RgbaImage> {
+    let rgb = image::RgbImage::from_raw(d.info.width as u32, d.info.height as u32, d.render().to_rgb())?;
+    Some(image::DynamicImage::ImageRgb8(rgb).to_rgba8())
+}
+
+/// Straight from RGBA with `jpeg-encoder`: no copy to RGB first, and faster than `image`'s encoder.
 pub fn to_jpeg(img: &image::RgbaImage, quality: u8) -> Vec<u8> {
     let mut out = Vec::new();
-    let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
-    let _ = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality).encode_image(&rgb);
+    let (w, h) = (img.width() as u16, img.height() as u16);
+    let _ = jpeg_encoder::Encoder::new(&mut out, quality).encode(img.as_raw(), w, h, jpeg_encoder::ColorType::Rgba);
     out
+}
+
+/// The live picture for the web page: wider photos are scaled down to this, as the page shows
+/// them at most this wide and full size would be several times the bytes to every phone
+const LIVE_MAX_WIDTH: u32 = 1024;
+
+/// JPEG of `img` for the live view, halved until it's at most `LIVE_MAX_WIDTH` wide (Full HD:
+/// 960 x 540).
+pub fn live_jpeg(img: &image::RgbaImage) -> Vec<u8> {
+    let mut small;
+    let mut img = img;
+    while img.width() > LIVE_MAX_WIDTH {
+        small = halve(img);
+        img = &small;
+    }
+    to_jpeg(img, 70)
+}
+
+/// Half the size, each pixel the average of 2 x 2: much faster than a general resize.
+fn halve(img: &image::RgbaImage) -> image::RgbaImage {
+    let (w, h) = (img.width() / 2, (img.height() / 2).max(1));
+    let (src, stride) = (img.as_raw(), img.width() as usize * 4);
+    let mut out = Vec::with_capacity(w as usize * h as usize * 4);
+    for y in 0..h as usize {
+        let (top, bottom) = (2 * y * stride, ((2 * y + 1).min(img.height() as usize - 1)) * stride);
+        for x in 0..w as usize {
+            let (a, b) = (top + 8 * x, bottom + 8 * x);
+            for c in 0..4 {
+                let sum = src[a + c] as u16 + src[a + 4 + c] as u16 + src[b + c] as u16 + src[b + 4 + c] as u16;
+                out.push(((sum + 2) / 4) as u8);
+            }
+        }
+    }
+    image::RgbaImage::from_raw(w, h, out).expect("w x h x 4 bytes")
 }
 
 /// Paints each missing 16x16 block as a smooth blend of block colours: received blocks' average
@@ -443,7 +491,7 @@ mod tests {
 
     #[test]
     fn rebuilds_wavelet_photo_with_lost_packets() {
-        let (w, h) = (256, 192);
+        let (w, h) = (640, 480);
         let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i % 251) as u8).collect();
         let packets = imgcodec::encode(&imgcodec::Planes::from_rgb(&rgb, w, h), 60, 0x85, imgcodec::burst(2, 5));
         let mut rx = ImageRx::default();
@@ -458,11 +506,48 @@ mod tests {
         let img = rx.rgba.as_ref().unwrap_or_else(|| panic!("no picture: {}", rx.status));
         assert_eq!(img.dimensions(), (w as u32, h as u32));
         assert_eq!(rx.blocks_got as usize, packets.len() / 3);
-        assert!(rx.status.starts_with("Image 133: burst 3/5 · 256×192, packet "), "{}", rx.status);
+        assert!(rx.status.starts_with("Image 133: burst 3/5 · 640×480, packet "), "{}", rx.status);
         // Of every 3 packets one was lost and one damaged; those before the first one heard don't
         // count, as the monitor had only just started
         let got = (0..packets.len()).filter(|n| n % 3 == 2).count();
         assert_eq!(rx.blocks_lost as usize, 2 * (got - 1));
+    }
+
+    /// A burst-sized photo has no picture while it arrives, only a status for the progress bar;
+    /// cut short by the next photo, what arrived of it is still saved.
+    #[test]
+    fn small_photo_has_no_preview_but_is_saved_partial() {
+        let (w, h) = (512, 384);
+        let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i % 249) as u8).collect();
+        let packets = imgcodec::encode(&imgcodec::Planes::from_rgb(&rgb, w, h), 60, 0x90, imgcodec::burst(0, 5));
+        let mut rx = ImageRx::default();
+        for p in &packets[..packets.len() / 2] {
+            rx.add(p, true);
+        }
+        rx.redraw_if_changed();
+        assert!(rx.rgba.is_none() && !rx.dirty, "{}", rx.status);
+        assert!(rx.status.contains(&format!("packet {}/{}", packets.len() / 2, packets.len())), "{}", rx.status);
+
+        // The next photo starts: the half-arrived one is decoded and saved as partial
+        let next = imgcodec::encode(&imgcodec::Planes::from_rgb(&rgb, w, h), 60, 0x91, imgcodec::burst(1, 5));
+        rx.add(&next[0], true);
+        let saved = rx.saved.take().expect("partial photo saved");
+        assert!(saved.name.ends_with("-burst1of5-partial.jpg") && saved.percent < 100, "{}", saved.name);
+        let _ = std::fs::remove_file(format!("images/{}", saved.name));
+    }
+
+    /// Full HD live pictures go out at 960 x 540, each pixel the average of 2 x 2.
+    #[test]
+    fn live_picture_is_halved() {
+        let img = image::RgbaImage::from_fn(1920, 1080, |x, y| image::Rgba([(x % 2 * 100) as u8, (y % 2 * 40) as u8, 7, 255]));
+        let small = halve(&img);
+        assert_eq!(small.dimensions(), (960, 540));
+        assert_eq!(small.get_pixel(10, 10).0, [50, 20, 7, 255]);
+        let live = image::load_from_memory(&live_jpeg(&img)).unwrap();
+        assert_eq!((live.width(), live.height()), (960, 540));
+        // Up to LIVE_MAX_WIDTH stays full size
+        let xga = image::RgbaImage::new(1024, 768);
+        assert_eq!(image::load_from_memory(&live_jpeg(&xga)).unwrap().width(), 1024);
     }
 
     #[test]

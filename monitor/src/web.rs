@@ -7,7 +7,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::thread::{sleep, spawn};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,38 +26,71 @@ const LOG_LINES: usize = 50;
 /// Longest an `api/live` request waits for a new picture; well under browser and tunnel timeouts
 const LIVE_WAIT: Duration = Duration::from_secs(15);
 
-/// What the window sends to the web thread.
+/// Cache-Control for each kind of answer: map tiles never change, photos hardly ever (their names
+/// carry the time), Leaflet only with a new monitor; the page is checked each time so a new
+/// monitor's page shows at once, and the API is always fresh
+const CACHE_FOREVER: &str = "public, max-age=31536000, immutable";
+const CACHE_DAY: &str = "public, max-age=86400";
+const CACHE_CHECK: &str = "no-cache";
+const CACHE_NEVER: &str = "no-store";
+/// Gallery thumbnails fit in this many pixels each way; the gallery shows them ~140-300 px wide
+const THUMB_SIZE: u32 = 320;
+
+/// What the window (and the web server's own request thread) sends to the web thread.
 pub enum Update {
     /// One telemetry row with the `CSV_KEYS` fields
     Telemetry(Value),
     Log(String),
     /// Latest live image as JPEG, and its status line
     Image(Vec<u8>, String),
+    /// New status line (progress) for a photo that has no live preview yet
+    Status(String),
     /// A photo saved in `images/`: name, time and where it was taken
     Photo(Value),
     /// Start a new flight folder; the page then only shows the new flight
     NewFlight,
+    /// A browser's request, from the thread accepting them
+    Request(Request),
 }
 
 pub fn unix_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Serves the page until the program ends; `report` shows problems in the console.
+/// Serves the page until the program ends; `report` shows problems in the console. Requests are
+/// accepted on their own thread and sent through `requests` into `updates`, so the web thread
+/// wakes the moment either a request or an update arrives.
 /// Everything is also written to the flight's folder in `logs/`, and reloaded from it after a
 /// restart, unless `new_flight`.
-pub fn serve(updates: Receiver<Update>, new_flight: bool, report: impl Fn(String)) {
+pub fn serve(updates: Receiver<Update>, requests: Sender<Update>, new_flight: bool, report: impl Fn(String)) {
     let server = match Server::http(("0.0.0.0", PORT)) {
         Ok(s) => s,
         Err(e) => return report(format!("Web page unavailable, port {PORT}: {e}")),
     };
+    spawn(move || {
+        for request in server.incoming_requests() {
+            if requests.send(Update::Request(request)).is_err() {
+                break;
+            }
+        }
+    });
     let mut flight = Flight::open(flight_dir(new_flight), &report);
-    let (mut image, mut image_status, mut image_version) = (Vec::new(), String::new(), 0u32);
-    // `api/live` requests waiting for a newer picture than the one they name
-    let mut live_waiting: Vec<(Request, usize, Instant)> = Vec::new();
+    let mut image = Vec::new();
+    // `live` counts every change of the live picture or its status, `image_version` only pictures
+    let (mut live, mut image_version, mut image_status) = (0u32, 0u32, String::new());
+    // `api/live` requests waiting for a newer status than the one they name
+    let mut live_waiting: Vec<(Request, u32, Instant)> = Vec::new();
 
     loop {
-        for update in updates.try_iter() {
+        // Until the oldest waiting `api/live` request has to be answered anyway
+        let timeout = live_waiting.iter().map(|(.., since)| LIVE_WAIT.saturating_sub(since.elapsed())).min();
+        let first = match updates.recv_timeout(timeout.unwrap_or(LIVE_WAIT)) {
+            Ok(update) => Some(update),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        // Everything already waiting too, so the answers below have the newest state
+        for update in first.into_iter().chain(updates.try_iter()) {
             match update {
                 Update::Telemetry(row) => {
                     append(&mut flight.telemetry_file, &row.to_string());
@@ -74,62 +107,69 @@ pub fn serve(updates: Receiver<Update>, new_flight: bool, report: impl Fn(String
                         flight.log.pop_front();
                     }
                 }
-                Update::Image(jpeg, status) => (image, image_status, image_version) = (jpeg, status, image_version + 1),
+                Update::Image(jpeg, status) => {
+                    (image, image_status) = (jpeg, status);
+                    (live, image_version) = (live + 1, image_version + 1);
+                }
+                Update::Status(status) => (image_status, live) = (status, live + 1),
                 Update::Photo(info) => {
                     append(&mut flight.photos_file, &info.to_string());
                     flight.photos.push(info);
                 }
                 // The old flight's folder stays on disk
                 Update::NewFlight => flight = Flight::open(flight_dir(true), &report),
+                Update::Request(request) => {
+                    let url = request.url().to_string();
+                    let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+                    match path {
+                        "/" => respond(request, include_bytes!("../web/index.html").to_vec(), "text/html; charset=utf-8", CACHE_CHECK),
+                        "/leaflet.js" => respond(request, include_bytes!("../web/leaflet.js").to_vec(), "text/javascript", CACHE_DAY),
+                        "/leaflet.css" => respond(request, include_bytes!("../web/leaflet.css").to_vec(), "text/css", CACHE_DAY),
+                        // The page asks for everything after what it already has
+                        "/api/state" => {
+                            let state = json!({
+                                "flight": flight.dir.file_name().map(|n| n.to_string_lossy()),
+                                "telemetry": flight.telemetry.get(param(query, "t")..).unwrap_or(&[]),
+                                "t": flight.telemetry.len(),
+                                "photos": flight.photos.get(param(query, "p")..).unwrap_or(&[]),
+                                "p": flight.photos.len(),
+                                "log": flight.log,
+                            });
+                            let body = state.to_string().into_bytes();
+                            spawn(move || respond(request, body, "application/json", CACHE_NEVER));
+                        }
+                        "/api/live" => live_waiting.push((request, param(query, "v") as u32, Instant::now())),
+                        "/api/image.jpg" => {
+                            let jpeg = image.clone();
+                            spawn(move || respond(request, jpeg, "image/jpeg", CACHE_NEVER));
+                        }
+                        // Files and tiles are slow, so they don't hold up the page's other requests
+                        _ if path.starts_with("/photos/") => {
+                            let name = path["/photos/".len()..].to_string();
+                            spawn(move || photo(request, &name));
+                        }
+                        _ if path.starts_with("/thumbs/") => {
+                            let name = path["/thumbs/".len()..].to_string();
+                            spawn(move || thumb(request, &name));
+                        }
+                        _ if path.starts_with("/tiles/") => {
+                            let tile_path = path.to_string();
+                            spawn(move || tile(request, &tile_path));
+                        }
+                        _ => not_found(request),
+                    }
+                }
             }
         }
 
         // Each answer is sent from its own thread, so a slow phone never holds up the others
         let (answer, wait) = live_waiting
             .drain(..)
-            .partition::<Vec<_>, _>(|(_, version, since)| *version != image_version as usize || since.elapsed() >= LIVE_WAIT);
+            .partition::<Vec<_>, _>(|(_, version, since)| *version != live || since.elapsed() >= LIVE_WAIT);
         live_waiting = wait;
         for (request, ..) in answer {
-            let body = json!({ "version": image_version, "status": image_status }).to_string().into_bytes();
-            spawn(move || respond(request, body, "application/json"));
-        }
-
-        // Short, so a new picture or telemetry row goes out with hardly any delay
-        let Ok(Some(request)) = server.recv_timeout(Duration::from_millis(20)) else { continue };
-        let url = request.url().to_string();
-        let (path, query) = url.split_once('?').unwrap_or((&url, ""));
-        match path {
-            "/" => respond(request, include_bytes!("../web/index.html").to_vec(), "text/html; charset=utf-8"),
-            "/leaflet.js" => respond(request, include_bytes!("../web/leaflet.js").to_vec(), "text/javascript"),
-            "/leaflet.css" => respond(request, include_bytes!("../web/leaflet.css").to_vec(), "text/css"),
-            // The page asks for everything after what it already has
-            "/api/state" => {
-                let state = json!({
-                    "flight": flight.dir.file_name().map(|n| n.to_string_lossy()),
-                    "telemetry": flight.telemetry.get(param(query, "t")..).unwrap_or(&[]),
-                    "t": flight.telemetry.len(),
-                    "photos": flight.photos.get(param(query, "p")..).unwrap_or(&[]),
-                    "p": flight.photos.len(),
-                    "log": flight.log,
-                });
-                let body = state.to_string().into_bytes();
-                spawn(move || respond(request, body, "application/json"));
-            }
-            "/api/live" => live_waiting.push((request, param(query, "v"), Instant::now())),
-            "/api/image.jpg" => {
-                let jpeg = image.clone();
-                spawn(move || respond(request, jpeg, "image/jpeg"));
-            }
-            // Files and tiles are slow, so they don't hold up the page's other requests
-            _ if path.starts_with("/photos/") => {
-                let name = path["/photos/".len()..].to_string();
-                spawn(move || photo(request, &name));
-            }
-            _ if path.starts_with("/tiles/") => {
-                let tile_path = path.to_string();
-                spawn(move || tile(request, &tile_path));
-            }
-            _ => not_found(request),
+            let body = json!({ "version": live, "image": image_version, "status": image_status }).to_string().into_bytes();
+            spawn(move || respond(request, body, "application/json", CACHE_NEVER));
         }
     }
 }
@@ -181,12 +221,35 @@ pub fn local_link() -> String {
     format!("Local link: http://{ip}:{PORT}")
 }
 
+/// Only plain file names, so nothing outside images/ can be read
+fn safe_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
 fn photo(request: Request, name: &str) {
-    // Only plain file names, so nothing outside images/ can be read
-    let safe = !name.is_empty() && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
     match std::fs::read(format!("images/{name}")) {
-        Ok(data) if safe => respond(request, data, "image/jpeg"),
+        Ok(data) if safe_name(name) => respond(request, data, "image/jpeg", CACHE_DAY),
         _ => not_found(request),
+    }
+}
+
+/// A small copy of a photo for the gallery, made on first use and kept in `images/thumbs/`: a
+/// Full HD photo is many times the bytes, too much for a phone loading a whole flight's gallery.
+fn thumb(request: Request, name: &str) {
+    if !safe_name(name) {
+        return not_found(request);
+    }
+    let file = format!("images/thumbs/{name}");
+    let data = std::fs::read(&file).ok().or_else(|| {
+        let img = image::open(format!("images/{name}")).ok()?.thumbnail(THUMB_SIZE, THUMB_SIZE).to_rgb8();
+        let mut data = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, 80).encode_image(&img).ok()?;
+        let _ = std::fs::create_dir_all("images/thumbs").and_then(|()| std::fs::write(&file, &data));
+        Some(data)
+    });
+    match data {
+        Some(data) => respond(request, data, "image/jpeg", CACHE_DAY),
+        None => not_found(request),
     }
 }
 
@@ -205,7 +268,7 @@ fn tile(request: Request, path: &str) {
         Some(data)
     });
     match data {
-        Some(data) => respond(request, data, "image/png"),
+        Some(data) => respond(request, data, "image/png", CACHE_FOREVER),
         None => not_found(request),
     }
 }
@@ -293,9 +356,10 @@ fn csv_cell(v: &Value) -> String {
     }
 }
 
-fn respond(request: Request, body: Vec<u8>, content_type: &str) {
-    let header = Header::from_bytes("Content-Type", content_type).expect("valid header");
-    let _ = request.respond(Response::from_data(body).with_header(header));
+fn respond(request: Request, body: Vec<u8>, content_type: &str, cache: &str) {
+    let header = |name: &str, value: &str| Header::from_bytes(name, value).expect("valid header");
+    let response = Response::from_data(body).with_header(header("Content-Type", content_type)).with_header(header("Cache-Control", cache));
+    let _ = request.respond(response);
 }
 
 fn not_found(request: Request) {

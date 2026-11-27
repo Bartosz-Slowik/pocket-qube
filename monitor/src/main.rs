@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use image_rx::{ImageRx, to_jpeg};
+use image_rx::{ImageRx, live_jpeg};
 use telemetry::Telemetry;
 
 mod image_rx;
@@ -50,7 +50,8 @@ fn main() {
     };
     let web_report = report(tx.clone(), "web");
     let new_flight = std::env::args().any(|a| a == "--new");
-    spawn(move || web::serve(web_rx, new_flight, web_report));
+    let requests = web_tx.clone();
+    spawn(move || web::serve(web_rx, requests, new_flight, web_report));
     let tunnel_report = report(tx.clone(), "web");
     spawn(move || web::tunnel(tunnel_report));
     report(tx.clone(), "web")(web::local_link());
@@ -77,6 +78,7 @@ fn main() {
         rssi: 0,
         link: LinkStats::default(),
         last_live_image: None,
+        last_status: String::new(),
         last_line: String::new(),
     };
     // Waking up regularly shows the last packets of an image even when no more arrive
@@ -108,6 +110,8 @@ struct Station {
     rssi: i16,
     link: LinkStats,
     last_live_image: Option<Instant>,
+    /// Image status the web page last got
+    last_status: String,
     last_line: String,
 }
 
@@ -221,13 +225,19 @@ impl Station {
                 "label": s.label, "alt": t.map(|t| t.alt), "lat": t.map(|t| t.lat), "lon": t.map(|t| t.lon),
             })));
         }
+        let status = || format!("{} | RSSI {} dBm", self.image.status, self.rssi);
         if self.image.dirty && (due || saved.is_some()) {
             if let Some(img) = &self.image.rgba {
-                let status = format!("{} | RSSI {} dBm", self.image.status, self.rssi);
-                let _ = self.web.send(web::Update::Image(to_jpeg(img, 70), status));
+                let _ = self.web.send(web::Update::Image(live_jpeg(img), status()));
             }
             self.image.dirty = false;
             self.last_live_image = Some(Instant::now());
+            self.last_status = self.image.status.clone();
+        } else if due && self.image.status != self.last_status {
+            // Small photos have no preview while they arrive: only the progress bar moves
+            let _ = self.web.send(web::Update::Status(status()));
+            self.last_live_image = Some(Instant::now());
+            self.last_status = self.image.status.clone();
         }
     }
 }
@@ -240,7 +250,7 @@ mod tests {
     /// `LIVE_IMAGE_EVERY`, with a status its progress bar reads (`packet <sent>/<total>`).
     #[test]
     fn live_image_while_photo_arrives() {
-        let (w, h) = (256, 192);
+        let (w, h) = (640, 480);
         let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i % 253) as u8).collect();
         let packets = imgcodec::encode(&imgcodec::Planes::from_rgb(&rgb, w, h), 60, 0x81, 0);
         let (web, updates) = channel();
@@ -253,6 +263,7 @@ mod tests {
             rssi: 0,
             link: LinkStats::default(),
             last_live_image: None,
+            last_status: String::new(),
             last_line: String::new(),
         };
         let mut progress = Vec::new();
@@ -276,5 +287,46 @@ mod tests {
         assert!(progress.len() >= 4, "{progress:?}");
         assert!(progress.windows(2).all(|p| p[0].0 < p[1].0), "{progress:?}");
         assert!(progress.iter().all(|&(_, total)| total as usize == packets.len()));
+    }
+
+    /// A burst-sized photo sends only status lines (the progress bar) while it arrives, and its
+    /// picture once complete.
+    #[test]
+    fn small_photo_sends_progress_then_picture() {
+        let (w, h) = (512, 384);
+        let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i % 247) as u8).collect();
+        let packets = imgcodec::encode(&imgcodec::Planes::from_rgb(&rgb, w, h), 60, 0x92, imgcodec::burst(4, 5));
+        let (web, updates) = channel();
+        let mut station = Station {
+            web,
+            sondehub: None,
+            telemetry: None,
+            sea_level_pa: None,
+            image: ImageRx::default(),
+            rssi: 0,
+            link: LinkStats::default(),
+            last_live_image: None,
+            last_status: String::new(),
+            last_line: String::new(),
+        };
+        let (mut statuses, mut pictures) = (0, 0);
+        for chunk in packets.chunks(packets.len() / 4) {
+            for p in chunk {
+                station.handle(Msg::Image { data: p.clone(), crc_ok: true, rssi: -90 });
+            }
+            station.last_live_image = Some(Instant::now() - LIVE_IMAGE_EVERY);
+            station.send_image();
+            for u in updates.try_iter() {
+                match u {
+                    web::Update::Status(_) => statuses += 1,
+                    web::Update::Image(..) => pictures += 1,
+                    web::Update::Photo(p) => {
+                        let _ = std::fs::remove_file(format!("images/{}", p["name"].as_str().unwrap()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(statuses >= 3 && pictures == 1, "{statuses} statuses, {pictures} pictures");
     }
 }

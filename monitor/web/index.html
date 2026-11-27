@@ -24,8 +24,8 @@
   canvas { width: 100%; height: 150px; background: #191b20; border-radius: 4px; }
   #livebox { display: flex; flex-direction: column; }
   #progress { height: 6px; background: #2a2e37; border-radius: 3px; margin: 4px 0 8px; overflow: hidden; }
-  /* Polls come every second, so a 1 s glide makes the bar move continuously */
-  #progress div { height: 100%; width: 0; background: #4682dc; transition: width 1s linear; }
+  /* No transition: the bar jumps straight to what has arrived (updates come ~5 times a second) */
+  #progress div { height: 100%; width: 0; background: #4682dc; }
   /* Absolute so the image fills the space next to the graphs instead of stretching the rows */
   #livewrap { position: relative; flex: 1; aspect-ratio: 4 / 3; }
   #live { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; border-radius: 4px; image-rendering: pixelated; }
@@ -149,20 +149,11 @@ function ascentRate() {
 }
 
 // How far the current photo has got: the camera's wavelet photos say which packet of how many
-// arrived last, the stored JPEGs how many blocks arrived. Jumps back to 0 without gliding for a
-// new photo
-let progressImage = null;
+// arrived last, the stored JPEGs how many blocks arrived
 function showProgress(status) {
   const m = status.match(/Image (\d+):.*(?:packet|blocks) (\d+)\/(\d+)/);
   if (!m) return;
   const bar = document.querySelector('#progress div');
-  if (m[1] !== progressImage) {
-    progressImage = m[1];
-    bar.style.transition = 'none';
-    bar.style.width = '0';
-    bar.offsetWidth; // applies the reset before the transition comes back
-    bar.style.transition = '';
-  }
   const done = Number(m[3]) ? m[2] / m[3] : 0;
   bar.style.width = 100 * done + '%';
   bar.style.background = done >= 1 ? '#50c878' : '';
@@ -274,7 +265,7 @@ function addPhoto(ph) {
   const where = ph.alt === null ? '' : ` · ${ph.alt.toFixed(0)} m`;
   // What kind of camera photo (burst k/5, XGA, Full HD); older log entries have none
   const kind = ph.label ? `<b>${ph.label}</b><br>` : '';
-  a.innerHTML = `<img loading="lazy" src="photos/${ph.name}" alt=""><span>${kind}${new Date(ph.time * 1000).toLocaleTimeString()}${where}${ph.partial ? ` · ${ph.complete ?? 'partial'}%` : ''}</span>`;
+  a.innerHTML = `<img loading="lazy" decoding="async" src="thumbs/${ph.name}" alt=""><span>${kind}${new Date(ph.time * 1000).toLocaleTimeString()}${where}${ph.partial ? ` · ${ph.complete ?? 'partial'}%` : ''}</span>`;
   g.prepend(a);
 }
 
@@ -320,17 +311,22 @@ async function poll() {
 }
 poll();
 
-// Live image: the server answers `api/live` as soon as there's a newer picture than `imageVersion`
-// (or after a while with the same one), so new pictures show without polling delay
+// Live image: the server answers `api/live` as soon as there's a newer status than `liveVersion`
+// (or after a while with the same one), so progress and new pictures show without polling delay.
+// Small photos only move the progress bar until they're complete, so `image` changes less often
+let liveVersion = -1;
 async function live() {
   for (;;) {
     try {
-      const s = await (await fetch('api/live?v=' + imageVersion)).json();
-      if (s.version !== imageVersion) {
-        imageVersion = s.version;
+      const s = await (await fetch('api/live?v=' + liveVersion)).json();
+      if (s.version !== liveVersion) {
+        liveVersion = s.version;
         document.getElementById('istatus').textContent = s.status;
         showProgress(s.status);
-        if (s.version > 0) loadLive(s.version);
+      }
+      if (s.image !== imageVersion) {
+        imageVersion = s.image;
+        if (s.image > 0) loadLive(s.image);
       }
     } catch (e) {
       await new Promise(r => setTimeout(r, 1000));

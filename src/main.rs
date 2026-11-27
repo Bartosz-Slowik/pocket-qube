@@ -288,15 +288,20 @@ async fn transmit_cycle(
         let _ = packet.extend_from_slice(&ms.to_le_bytes());
         let _ = packet.extend_from_slice(&image);
         radio::send_flrc(radio, &packet).await?;
+        // While it's on air: the next camera packet, so the radio isn't idle during that read
+        camera.prefetch().await;
         // The receiver forwards each packet while the next is on air, so no gap is needed.
-        // `end` was taken before the FIFO write, hence the extra bound
+        // Nothing to check until the packet is nearly done (`end` has a 2 ms margin), then often,
+        // so the next one starts right after. `end` was taken before the FIFO write, hence the
+        // extra bound
+        gps.listen(uart, end - Duration::from_millis(2)).await;
         let give_up = end + Duration::from_millis(5);
         while !radio::sent(radio).await? {
             if Instant::now() > give_up {
                 unconfirmed += 1;
                 break;
             }
-            gps.listen(uart, Instant::now() + Duration::from_millis(1)).await;
+            gps.listen(uart, Instant::now() + Duration::from_micros(100)).await;
         }
     }
     if forced > 0 {

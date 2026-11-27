@@ -4,9 +4,11 @@
 //! It takes photos in a repeating `SCHEDULE`: a quick burst of small ones and two XGA ones in the
 //! sensor's XGA mode, then a Full HD one (see `Shot`). The sensor delivers JPEGs (raw Full HD
 //! wouldn't fit in PSRAM twice); `jpeg.rs` decodes them block by block into the encoder, scaling
-//! down for the burst. The next photo is taken while the end of the
-//! current one goes out, timed by how long that kind of photo took last time, so the STM32 never
-//! waits for a photo and the photo is no older than it has to be.
+//! down for the burst. The next shot is taken while the current photos go out, started as far
+//! ahead as that kind of shot needed last time (for a burst: so each of its photos is ready by
+//! the time the ones before it have gone out), so the STM32 never waits for a photo and the photo
+//! is no older than it has to be. A whole burst can wait in the queue, so the photo thread is free
+//! for the next shot the moment it's asked for.
 //! Each 260-byte transfer is `seq len packet.. crc16(BE) zeros..`; the STM32 drops frames with a
 //! bad CRC.
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -97,9 +99,15 @@ impl Shot {
     }
 }
 
-/// How long the next shot in the schedule will take to be ready, from last time; `serve_spi` asks
-/// for it that long before the current photo has gone out
+/// Photos handed over but not yet being sent: a whole burst fits, so the photo thread never waits
+/// on the SPI thread mid-burst and can start the next shot as soon as it's asked for
+const QUEUE_PHOTOS: usize = BURST_PHOTOS as usize;
+
+/// How long ahead the next shot in the schedule has to be started so none of its photos is late,
+/// from last time; `serve_spi` asks for it that long before what it has to send runs out
 static NEXT_SHOT_MS: AtomicU32 = AtomicU32::new(3000);
+/// Packets of the photos waiting in the queue, so `serve_spi` knows how much it has left to send
+static QUEUED_PACKETS: AtomicU32 = AtomicU32::new(0);
 
 /// SPI DMA needs word-aligned buffers.
 #[repr(align(4))]
@@ -131,7 +139,7 @@ fn main() {
     info!("Camera and SPI ready");
 
     let (want_tx, want_rx) = sync_channel(1);
-    let (photo_tx, photo_rx) = sync_channel(1);
+    let (photo_tx, photo_rx) = sync_channel(QUEUE_PHOTOS);
     if let Err(e) = thread::Builder::new().stack_size(8192).spawn(move || serve_spi(want_tx, photo_rx)) {
         reboot(&format!("can't start the SPI thread: {e}"));
     }
@@ -145,6 +153,9 @@ fn main() {
         wait(&want_rx);
         let start = Instant::now();
         let mut waited = Duration::ZERO;
+        // How long ahead this shot has to start: each photo must be ready by the time the ones
+        // before it in the shot have gone out (`sent_before_ms`)
+        let (mut lead_ms, mut sent_before_ms) = (0u32, 0u32);
         let other_mode = shot.frame_size() != camera::framesize_t_FRAMESIZE_XGA;
         if other_mode {
             // XGA's white balance is right; locked to it, Full HD should be too
@@ -182,27 +193,34 @@ fn main() {
                 packets.len(),
                 encoding.elapsed().as_millis()
             );
+            // Only the work counts: waiting for the SPI thread to take a photo isn't time it needs
+            let ready_ms = start.elapsed().saturating_sub(waited).as_millis() as u32;
+            lead_ms = lead_ms.max(ready_ms.saturating_sub(sent_before_ms));
+            sent_before_ms += packets.len() as u32 * 1000 / SEND_RATE;
             waited += hand_over(&photo_tx, (photo, packets));
             photo += 1;
         }
-        // Only the work counts: waiting for the SPI thread to take a photo isn't time it needs
-        took_ms[n] = start.elapsed().saturating_sub(waited).as_millis() as u32;
+        took_ms[n] = lead_ms;
         NEXT_SHOT_MS.store(took_ms[(n + 1) % SCHEDULE.len()], Relaxed);
     }
 }
 
-/// Gives a photo to the SPI thread, which only takes it once the one before has gone out (up to
-/// ~30 s for Full HD), feeding the watchdog meanwhile. Returns how long that took.
+/// Queues a photo for the SPI thread. Only waits if `QUEUE_PHOTOS` are already waiting (the
+/// schedule never gets that far ahead), feeding the watchdog meanwhile. Returns how long that took.
 fn hand_over(tx: &SyncSender<Photo>, photo: Photo) -> Duration {
     let start = Instant::now();
     let mut photo = photo;
     loop {
         feed();
+        let packets = photo.1.len() as u32;
+        // Counted before it's in the queue, so the SPI thread never takes it uncounted
+        QUEUED_PACKETS.fetch_add(packets, Relaxed);
         match tx.try_send(photo) {
             Ok(()) => return start.elapsed(),
             Err(TrySendError::Full(p)) => {
+                QUEUED_PACKETS.fetch_sub(packets, Relaxed);
                 photo = p;
-                thread::sleep(Duration::from_millis(50));
+                thread::sleep(Duration::from_millis(10));
             }
             Err(TrySendError::Disconnected(_)) => reboot("the SPI thread stopped"),
         }
@@ -221,7 +239,8 @@ fn wait<T>(rx: &Receiver<T>) -> T {
 }
 
 /// Hands out one packet per SPI transfer as the STM32 reads them. Asks for the next shot when
-/// what's left of the current photo takes about as long to send as that shot takes to be ready.
+/// what's left to send (the current photo and the queued ones) takes about as long as that shot
+/// needs to start ahead.
 fn serve_spi(want: SyncSender<()>, photos: Receiver<Photo>) {
     watch();
     let mut tx = Frame([0; FRAME]);
@@ -235,6 +254,7 @@ fn serve_spi(want: SyncSender<()>, photos: Receiver<Photo>) {
     ask();
     loop {
         let (photo, packets) = wait(&photos);
+        QUEUED_PACKETS.fetch_sub(packets.len() as u32, Relaxed);
         let start = Instant::now();
         // Bits the STM32 clocked per transfer: all of them, some, or none
         let (mut full, mut short, mut none) = (0u32, 0u32, 0u32);
@@ -242,7 +262,7 @@ fn serve_spi(want: SyncSender<()>, photos: Receiver<Photo>) {
             feed();
             // 20% and 10 packets to spare
             let early = (NEXT_SHOT_MS.load(Relaxed) * SEND_RATE / 1000 * 6 / 5 + 10) as usize;
-            if packets.len() - i <= early {
+            if QUEUED_PACKETS.load(Relaxed) as usize + packets.len() - i <= early {
                 ask();
             }
             fill(&mut tx, seq, packet);

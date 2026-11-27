@@ -20,15 +20,38 @@ pub struct Camera {
     good: u32,
     damaged: u32,
     empty: u32,
+    /// Packet read early by `prefetch`, handed out by the next `next`; kept across cycles, so a
+    /// packet read just before a cycle ends isn't lost
+    pending: Option<Vec<u8, MAX_PACKET>>,
 }
 
 impl Camera {
     pub fn new(spi: Spi<'static, Async, Master>, cs: Output<'static>) -> Self {
-        Self { spi, cs, last_packet: None, good: 0, damaged: 0, empty: 0 }
+        Self { spi, cs, last_packet: None, good: 0, damaged: 0, empty: 0, pending: None }
     }
 
-    /// Reads the next packet into `out`; false if there was no intact one.
+    /// The next packet into `out`; false if there was no intact one.
     pub async fn next(&mut self, out: &mut Vec<u8, MAX_PACKET>) -> bool {
+        if let Some(packet) = self.pending.take() {
+            *out = packet;
+            return true;
+        }
+        self.read(out).await
+    }
+
+    /// Reads the next packet now, for `next` to hand out: done while the radio sends the previous
+    /// one, so the radio doesn't sit idle during the SPI read.
+    pub async fn prefetch(&mut self) {
+        if self.pending.is_none() {
+            let mut packet = Vec::new();
+            if self.read(&mut packet).await {
+                self.pending = Some(packet);
+            }
+        }
+    }
+
+    /// Reads a packet from the ESP32 into `out`; false if there was no intact one.
+    async fn read(&mut self, out: &mut Vec<u8, MAX_PACKET>) -> bool {
         let mut frame = [0u8; FRAME];
         self.cs.set_low();
         Timer::after_micros(10).await;
