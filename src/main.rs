@@ -18,7 +18,7 @@ use embassy_stm32::gpio::{Input, Level, Output, Pull, Speed};
 use embassy_stm32::usart::{self, BufferedUart};
 use embassy_stm32::wdg::IndependentWatchdog;
 use embassy_stm32::{bind_interrupts, i2c::I2c, peripherals, rcc, spi, time::Hertz};
-use embassy_time::{Delay, Duration, Instant};
+use embassy_time::{Delay, Duration, Instant, Timer};
 use embedded_hal_bus::i2c::RefCellDevice;
 use embedded_io_async::Read;
 use heapless::Vec;
@@ -42,7 +42,7 @@ const MIN_SATS_FOR_REFERENCE: u8 = 5;
 const FLRC_STOP: Duration = Duration::from_millis(200);
 
 #[embassy_executor::main]
-async fn main(_spawner: Spawner) {
+async fn main(spawner: Spawner) {
     let mut config = embassy_stm32::Config::default();
     // 4 MHz default is too slow to keep up with 115200 baud GPS
     config.rcc.msis = Some(rcc::MSIRange::RANGE_48MHZ);
@@ -51,6 +51,9 @@ async fn main(_spawner: Spawner) {
     // Resets the MCU if the main loop stalls
     let mut watchdog = IndependentWatchdog::new(p.IWDG, 8_000_000);
     watchdog.unleash();
+
+    // PA1 stays low for 3s, then high for 6s, independent of the main loop
+    unwrap!(spawner.spawn(pa1_high_after_boot(Output::new(p.PA1, Level::Low, Speed::Low))));
 
     // Radio (LR2021 on SPI1), set up inside the loop so it can recover
     let mut spi_cfg = spi::Config::default();
@@ -242,6 +245,17 @@ async fn main(_spawner: Spawner) {
         }
         seq = seq.wrapping_add(1);
     }
+}
+
+/// Waits 3s, drives `pin` high for 20s, then low.
+#[embassy_executor::task]
+async fn pa1_high_after_boot(mut pin: Output<'static>) {
+    Timer::at(Instant::from_secs(3)).await;
+    pin.set_high();
+    info!("PA1 high");
+    Timer::after(Duration::from_secs(20)).await;
+    pin.set_low();
+    info!("PA1 low");
 }
 
 /// Telemetry on LoRa, then FLRC image packets until shortly before `next_tx`. Each FLRC packet is
